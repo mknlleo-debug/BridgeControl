@@ -1,0 +1,877 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bridge Control — الكمبيوتر</title>
+<style>
+:root{--bg:#0b1220;--card:#111a2e;--card2:#16223c;--txt:#e8eefc;--dim:#8fa3c8;
+--accent:#3b82f6;--ok:#22c55e;--bad:#ef4444;--line:#22335a;--warn:#f59e0b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);
+font-family:system-ui,"Segoe UI",Tahoma,Arial,sans-serif}
+.topbar{position:sticky;top:0;z-index:20;background:var(--card);
+box-shadow:0 8px 24px rgba(0,0,0,.35)}
+header{background:var(--card);border-bottom:1px solid var(--line);
+padding:10px 16px;display:flex;gap:14px;align-items:center;flex-wrap:wrap;
+justify-content:space-between}
+.header-left,.header-right{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.header-right{margin-inline-start:auto}
+button.global-stop{background:#dc2626;color:#fff;border:2px solid #fecaca;
+border-radius:12px;padding:10px 18px;font-size:16px;font-weight:800;cursor:pointer;
+box-shadow:0 0 0 3px rgba(220,38,38,.25)}
+header h1{font-size:18px;margin:0}
+.dot{width:11px;height:11px;border-radius:50%;background:var(--dim);display:inline-block}
+.dot.on{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+.dot.rec{background:var(--bad);box-shadow:0 0 8px var(--bad);animation:pulse 1s infinite}
+@keyframes pulse{50%{opacity:.35}}
+.pill{background:var(--card2);border:1px solid var(--line);border-radius:20px;
+padding:4px 12px;font-size:13px;color:var(--dim)}
+.pill b{color:var(--txt)}
+nav{background:var(--card);
+border-bottom:1px solid var(--line);display:flex;gap:6px;padding:8px 16px;flex-wrap:wrap}
+nav button{background:var(--card2);color:var(--dim);border:1px solid var(--line);
+border-radius:14px;padding:8px 18px;font-size:15px;cursor:pointer}
+nav button.active{background:var(--accent);color:#fff;border-color:var(--accent)}
+main{padding:16px 16px 40px;max-width:980px;margin:auto}
+section{display:none}section.active{display:block}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;
+padding:16px;margin-bottom:14px}
+.card h2{margin:0 0 10px;font-size:16px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+button.act{background:var(--accent);color:#fff;border:0;border-radius:12px;
+padding:9px 18px;font-size:14px;cursor:pointer}
+button.ghost{background:var(--card2);color:var(--txt);border:1px solid var(--line);
+border-radius:12px;padding:9px 18px;font-size:14px;cursor:pointer}
+button.danger{background:var(--bad);color:#fff;border:0;border-radius:12px;
+padding:9px 18px;font-size:14px;cursor:pointer}
+input,select,textarea{background:var(--card2);color:var(--txt);border:1px solid var(--line);
+border-radius:12px;padding:10px 14px;font-size:14px}
+textarea{width:100%;min-height:70px}
+pre{background:#0a0f1c;border:1px solid var(--line);border-radius:12px;padding:12px;
+overflow:auto;direction:ltr;text-align:left;font-size:13px;white-space:pre-wrap}
+.dim{color:var(--dim);font-size:13px}
+.badge{background:var(--warn);color:#111;border-radius:10px;padding:1px 9px;font-size:12px}
+.switch{position:relative;width:52px;height:28px;appearance:none;background:var(--card2);
+border:1px solid var(--line);border-radius:20px;cursor:pointer;outline:none;transition:.2s}
+.switch:checked{background:var(--ok)}
+.switch::after{content:"";position:absolute;top:3px;right:4px;width:20px;height:20px;
+border-radius:50%;background:#fff;transition:.2s}
+.switch:checked::after{transform:translateX(-23px)}
+table{width:100%;border-collapse:collapse}td,th{padding:8px;border-bottom:1px solid var(--line);
+text-align:right;font-size:14px}
+#chatLog{min-height:220px;max-height:420px;overflow:auto}
+.msg{background:var(--card2);border-radius:14px;padding:9px 13px;margin:7px 0}
+.msg b{color:var(--accent)}
+a{color:var(--accent)}
+button:disabled{opacity:.55;cursor:wait}
+.pill.alert{border-color:var(--warn);color:var(--warn)}
+.pill.live{border-color:var(--bad);color:#fca5a5}
+.warnbox{background:#2a2110;border:1px solid var(--warn);border-radius:14px;
+padding:12px 14px;margin:10px 0}
+.errbox{background:#2a1215;border:1px solid var(--bad);border-radius:14px;
+padding:12px 14px;margin:10px 0}
+.okbox{background:#0f2417;border:1px solid var(--ok);border-radius:14px;
+padding:12px 14px;margin:10px 0}
+.visual-task{background:var(--card2);border:1px solid var(--line);border-radius:12px;
+padding:10px 13px;margin:8px 0;white-space:pre-wrap;word-break:break-word}
+pre.visual-log{direction:rtl;text-align:right;max-height:220px}
+button.visual-stop{width:100%;padding:15px;font-size:17px;font-weight:700;margin-top:12px}
+.field{margin:12px 0}.field label{display:block;margin-bottom:6px;font-size:14px}
+.field input,.field select{width:100%;max-width:560px}
+.field .row input{flex:1;min-width:220px}
+.hint{color:var(--dim);font-size:13px;margin-top:5px}
+#screenMode.drive{border-color:var(--bad);color:#fca5a5}
+.card.visual-alert{border:3px solid var(--warn);background:#2a2110;
+box-shadow:0 0 0 4px rgba(245,158,11,.25),0 0 28px rgba(245,158,11,.35)}
+.card.visual-alert h2{color:#fde68a;font-size:19px}
+.visual-pending-action{border:2px solid var(--warn);background:#111827;
+color:#fff;font-size:16px;font-weight:700}
+.card.visual-alert [data-visual-decide],.card.visual-alert [data-visual-confirm]{
+padding:13px 24px;font-size:16px;font-weight:800}
+</style>
+</head>
+<body>
+<div class="topbar">
+<header>
+  <div class="header-left">
+    <h1 id="appName">🌉 Bridge Control</h1>
+    <span class="pill" id="appVersion">v1.74.0</span>
+    <span class="pill"><span id="connDot" class="dot"></span> <b id="connTxt">…</b></span>
+    <span class="pill">📱 الأجهزة المربوطة: <b id="clientsN">0</b></span>
+    <span class="pill"><span id="screenDot" class="dot"></span>
+      مشاركة الشاشة: <b id="screenTxt">مقفولة</b></span>
+    <span class="pill">🤖 جيميناي: <b id="gemTxt">مقفول</b></span>
+  </div>
+  <div class="header-right">
+    <span class="pill" id="visualPill">👁️ الوكيل البصري Visual: <b id="visualPillTxt">خامل Idle</b></span>
+    <button class="global-stop" id="globalStopBtn" onclick="stopBridge()">⏹ إيقاف فوري</button>
+  </div>
+</header>
+<nav>
+  <button data-tab="chat" class="active">💬 شات</button>
+  <button data-tab="cmds">⌨️ أوامر وموافقات <span id="apprBadge" class="badge" hidden>0</span></button>
+  <button data-tab="files">📁 تبادل ملفات</button>
+  <button data-tab="setup">🔗 ربط وإعدادات <span id="pairBadge" class="badge" hidden>0</span></button>
+  <button data-tab="providers">🔑 المنصة والمفاتيح Platform &amp; Keys</button>
+</nav>
+</div>
+<main>
+
+<section id="tab-chat" class="active">
+  <div class="card"><h2>💬 الشات والوكلاء</h2>
+    <div class="row">
+      <label>جيميناي</label>
+      <input type="checkbox" id="gemToggle" class="switch">
+      <span class="dim" id="gemNote">بيشتغل من الموبايل — الكمبيوتر أوفلاين ومش محتاج مفاتيح</span>
+    </div>
+    <div id="chatLog"><p class="dim">جيميناي واللوحة عن طريق الموبايل (الكمبيوتر مالوش إنترنت)؛ هنا حالة الطلب وآخر نشاط.</p></div>
+  </div>
+  <div class="card" id="visualCard"><h2>👁️ الوكيل البصري Visual agent</h2>
+    <div id="visualBody"><p class="dim">جاري جلب حالة الوكيل البصري… Loading visual agent status…</p></div>
+  </div>
+  <div class="card"><h2>🖥 مشاركة الشاشة Screen sharing</h2>
+    <div class="row">
+      <select id="screenClient"></select>
+      <select id="screenMode" aria-label="وضع مشاركة الشاشة Screen mode">
+        <option value="watch" selected>مشاهدة فقط Watch — من غير تنفيذ</option>
+        <option value="guide">إرشاد Guide — اقتراحات فقط، من غير تنفيذ</option>
+        <option value="drive">⚠️ تحكم Drive — نقر وكتابة على الكمبيوتر</option>
+      </select>
+      <button class="act" id="screenStartBtn" onclick="screenStart()">افتح مشاهدة Watch ٣٠ دقيقة</button>
+      <button class="ghost" id="screenStopBtn" onclick="screenStop()">اقفل المشاركة</button>
+      <span class="dim" id="screenAsks"></span>
+    </div>
+    <p class="dim" id="screenModeNote" style="margin:10px 0 0"></p>
+  </div>
+</section>
+
+<section id="tab-cmds">
+  <div class="card"><h2>✅ موافقات مستنية قرارك</h2>
+    <div id="approvals"><p class="dim">مفيش موافقات مستنية.</p></div>
+  </div>
+  <div class="card"><h2>⌨️ تنفيذ أمر على الكمبيوتر</h2>
+    <textarea id="cmdBox" dir="ltr" placeholder="dir C:\"></textarea>
+    <div class="row" style="margin-top:10px">
+      <button class="act" id="execBtn" onclick="execCmd()">نفّذ</button>
+      <button class="ghost" onclick="document.getElementById('cmdBox').value=''">مسح</button>
+      <button class="ghost" id="copyOut" hidden onclick="copyOutput()">نسخ النتيجة</button>
+      <span class="dim">Ctrl+Enter للتنفيذ. الأوامر الخطيرة بتجيلك بتحذير وتوافق أو ترفض بنفسك.</span>
+    </div>
+    <pre id="cmdOut" hidden></pre>
+  </div>
+  <div class="card"><h2>🧾 آخر الشغلانات</h2><div id="jobs"></div></div>
+</section>
+
+<section id="tab-files">
+  <div class="card"><h2>📁 تبادل ملفات مع الموبايل</h2>
+    <div class="row">
+      <input type="file" id="filePick">
+      <button class="act" onclick="uploadFile()">⬆ ارفع للكمبيوتر</button>
+      <button class="ghost" onclick="loadFiles()">🔄 تحديث القايمة</button>
+      <span class="dim" id="filesNote"></span>
+    </div>
+    <table><thead><tr><th>الملف</th><th>الحجم</th><th></th></tr></thead>
+    <tbody id="filesBody"></tbody></table>
+  </div>
+</section>
+
+
+<section id="tab-providers">
+  <div class="card"><h2>🔑 المنصة والمفاتيح Platform &amp; Keys</h2>
+    <p class="dim">اختار المنصة وحط المفتاح هنا على الكمبيوتر. المفتاح المحفوظ
+    مش بيظهر تاني أبدًا — بيظهر تلميح بس (•••• وآخر ٤). سيب خانة المفتاح فاضية
+    عشان المحفوظ يفضل زي ما هو. Choose a platform and enter its key on this PC.
+    A saved key is never shown again, only a hint; leave the key blank to keep it.</p>
+    <div class="field"><label for="provPlatform">المنصة Platform</label>
+      <select id="provPlatform">
+        <option value="offline">Offline — أوفلاين (من غير منصة)</option>
+        <option value="telegram">Telegram — تيليجرام</option>
+        <option value="gemini">Gemini — جيميناي</option>
+        <option value="openai">OpenAI</option>
+        <option value="anthropic">Anthropic</option>
+        <option value="deepseek">DeepSeek</option>
+        <option value="openrouter">OpenRouter</option>
+        <option value="claude">Claude — كلود</option>
+        <option value="custom">Custom — مخصص (رابط وموديل من عندك)</option>
+      </select></div>
+    <div class="field" data-prov="telegram_note"><div class="hint">
+      📱 Telegram polling بيشتغل على الموبايل المربوط في خدمة أمامية،
+      وبيبعت الأوامر المسموحة للكمبيوتر على USB / شبكة خاصة / Tailscale.
+      الكمبيوتر نفسه مش بيستقبل من تيليجرام ويفضل offline-safe.
+      Telegram long polling runs on the paired Android phone; this PC
+      never polls Telegram. شغّل «Enable Telegram Listening /
+      تشغيل استقبال تيليجرام» من إعدادات الموبايل بعد الحفظ والمزامنة.
+      Board / Cloudflare Worker اختياري ومقفول إلا لو فعّلته بنفسك
+      على الموبايل.</div></div>
+    <div class="field" data-prov="bot_name"><label for="provBotName">اسم البوت Bot name (اختياري)</label>
+      <input id="provBotName" dir="ltr" maxlength="64" autocomplete="off"
+        placeholder="my_bridge_bot"></div>
+    <div class="field" data-prov="api_key"><label for="provApiKey">مفتاح API Key</label>
+      <div class="row">
+        <input id="provApiKey" type="password" dir="ltr" autocomplete="new-password"
+          placeholder="الصق المفتاح هنا — Paste the key here">
+        <button class="ghost" type="button" data-show="provApiKey">👁 إظهار Show</button>
+      </div>
+      <div class="hint" id="provApiKeyHint"></div></div>
+    <div class="field" data-prov="bot_token"><label for="provBotToken">توكن البوت Bot token</label>
+      <div class="row">
+        <input id="provBotToken" type="password" dir="ltr" autocomplete="new-password"
+          placeholder="123456789:AA…">
+        <button class="ghost" type="button" data-show="provBotToken">👁 إظهار Show</button>
+      </div>
+      <div class="hint" id="provBotTokenHint"></div></div>
+    <div class="field" data-prov="allowed_chat_id"><label for="provChatId">رقم الشات المسموح Allowed chat ID</label>
+      <input id="provChatId" dir="ltr" inputmode="numeric" autocomplete="off"
+        placeholder="-1001234567890">
+      <div class="hint">رقم بس. الأفضل رقم شاتك الخاص؛ لو حطيت رقم مجموعة (-100…) أي عضو فيها يقدر يبعت أوامر. Numeric only; prefer your private chat id — a group id lets every group member command the PC.</div></div>
+    <div class="field" data-prov="base_url"><label for="provBaseUrl">رابط المنصة Base URL</label>
+      <input id="provBaseUrl" dir="ltr" autocomplete="off" placeholder="https://…">
+      <div class="hint" id="provBaseUrlHint"></div></div>
+    <div class="field" data-prov="model"><label for="provModel">الموديل Model</label>
+      <input id="provModel" dir="ltr" autocomplete="off" maxlength="128"></div>
+    <div class="field"><div class="row">
+      <label for="provSync" style="margin:0">مزامنة المفاتيح مع الموبايل Sync keys with phone</label>
+      <input type="checkbox" id="provSync" class="switch">
+    </div>
+    <div class="hint">لما تكون شغالة، الموبايل المربوط يقدر يزامن المفاتيح على الشبكة
+    الخاصة / USB / Tailscale بس. مقفولة = المفاتيح ما بتتنقلش، الإعدادات العادية بس.
+    On: the paired phone may sync keys over the private link only. Off: keys never transfer.</div></div>
+    <div class="row" style="margin-top:14px">
+      <button class="act" id="provSaveBtn" onclick="saveProviders()">💾 حفظ Save</button>
+      <button class="ghost" id="provReloadBtn" onclick="loadProviders(true)">🔄 إعادة تحميل Reload</button>
+      <button class="danger" id="provClearBtn" onclick="clearProviderKeys()">🗑 مسح المفاتيح Clear keys</button>
+      <span class="dim" id="provNote"></span>
+    </div>
+  </div>
+</section>
+
+<section id="tab-setup">
+  <div class="card"><h2>🔗 طلبات الربط</h2><div id="pairList">
+    <p class="dim">مفيش طلبات ربط.</p></div></div>
+  <div class="card"><h2>📱 الأجهزة المربوطة</h2><div id="clientsList"></div></div>
+  <div class="card"><h2>⚙️ الحالة</h2><pre id="statusBox">…</pre>
+    <p class="dim">الاتصال بالموبايل على الشبكة المحلية HTTP من غير تشفير:
+    خليه على شبكة خاصة موثوقة، أو USB، أو Tailscale — مش شبكة عامة.</p></div>
+</section>
+
+</main>
+<div id="toast" role="status" style="position:fixed;bottom:18px;right:50%;transform:translateX(50%);
+background:var(--card2);border:1px solid var(--line);border-radius:14px;padding:10px 18px;
+z-index:30;display:none;max-width:90vw;text-align:center"></div>
+<script>
+const CSRF='__CSRF__';
+const H=()=>({'Content-Type':'application/json','X-Bridge-Csrf':CSRF});
+async function api(path,method='GET',body){
+  const ctl=new AbortController();
+  const timer=setTimeout(()=>ctl.abort(),10000);
+  try{
+    const r=await fetch(path,{method,headers:H(),signal:ctl.signal,
+      body:body!==undefined?JSON.stringify(body):undefined});
+    let j={};try{j=await r.json()}catch(e){}
+    return{ok:r.ok,status:r.status,j};
+  }catch(e){return{ok:false,status:0,j:{error:'الاتصال بالبرنامج وقع'}}}
+  finally{clearTimeout(timer)}
+}
+const $=id=>document.getElementById(id);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const human=n=>n<1024?n+' B':n<1048576?Math.round(n/1024)+' KB':(n/1048576).toFixed(1)+' MB';
+let toastTimer=null;
+function toast(msg){
+  const t=$('toast');t.textContent=msg;t.style.display='block';
+  clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.style.display='none',4200);
+}
+const busy=new Set();
+async function once(key,fn){
+  if(busy.has(key))return;
+  busy.add(key);
+  try{await fn()}finally{busy.delete(key)}
+}
+
+document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{
+  document.querySelectorAll('nav button').forEach(x=>x.classList.remove('active'));
+  document.querySelectorAll('section').forEach(x=>x.classList.remove('active'));
+  b.classList.add('active');$('tab-'+b.dataset.tab).classList.add('active');
+  if(b.dataset.tab==='files')loadFiles();
+  if(b.dataset.tab==='providers'&&!provDirty)loadProviders();
+});
+$('cmdBox').addEventListener('keydown',e=>{
+  if(e.key==='Enter'&&(e.ctrlKey||e.metaKey))execCmd();
+});
+function copyOutput(){
+  navigator.clipboard&&navigator.clipboard.writeText($('cmdOut').textContent)
+    .then(()=>toast('اتنسخت ✓'),()=>toast('النسخ ما نفعش'));
+}
+
+/* ---- Visual agent (الوكيل البصري) ---- */
+let visualSession=null;      // kept in JS, never interpolated into HTML
+let lastVisualHtml='';
+const VISUAL_STATES={
+  idle:'خامل Idle',
+  waiting_approval:'مستني موافقتك Waiting approval',
+  running:'شغال Running',
+  waiting_confirmation:'مستني تأكيدك Waiting confirmation',
+  done:'خلص Done',
+  ask_user:'محتاج ردك Needs your input',
+  error:'خطأ Error',
+  stopped:'اتوقف Stopped'
+};
+const numOrNull=x=>{
+  if(x===null||x===undefined||x==='')return null;
+  const n=Number(x);return Number.isFinite(n)?n:null;
+};
+function fmtLeft(sec){
+  const n=numOrNull(sec);if(n===null)return '';
+  const t=Math.max(0,Math.round(n));
+  const m=Math.floor(t/60),s=t%60;
+  return m+':'+String(s).padStart(2,'0');
+}
+function visualModeLabel(mode){
+  if(mode==='drive')return '⚠️ تحكم Drive — بينفّذ نقر وكتابة';
+  if(mode==='guide')return 'إرشاد Guide — اقتراحات فقط، من غير تنفيذ';
+  return esc(mode||'—');
+}
+function renderVisual(v){
+  if(!v||typeof v!=='object')v={state:'idle'};
+  const state=String(v.state||'idle');
+  const mode=String(v.mode||'');
+  visualSession=(v.session===undefined?null:v.session);
+  const step=numOrNull(v.step),maxSteps=numOrNull(v.max_steps);
+  const left=fmtLeft(v.left);
+  // Header pill: state / mode / step (textContent only — no HTML injection).
+  $('visualPillTxt').textContent=(VISUAL_STATES[state]||state)
+    +(mode?(' · '+(mode==='drive'?'Drive':mode==='guide'?'Guide':mode)):'')
+    +(step!==null?(' · خطوة Step '+step+(maxSteps!==null?('/'+maxSteps):'')):'');
+  $('visualPill').className='pill'
+    +(state==='running'?' live'
+      :(['waiting_approval','waiting_confirmation','ask_user'].includes(state)?' alert':''));
+  $('visualCard').className='card'
+    +(['waiting_approval','waiting_confirmation'].includes(state)
+      ?' visual-alert':'');
+  const info=[];
+  if(v.client_name)info.push('📱 الجهاز Client: <b>'+esc(v.client_name)+'</b>');
+  if(mode)info.push('الوضع Mode: <b>'+visualModeLabel(mode)+'</b>');
+  if(step!==null||maxSteps!==null)
+    info.push('الخطوة Step: <b>'+(step===null?'—':step)+' / '+(maxSteps===null?'—':maxSteps)+'</b>');
+  if(left)info.push('الوقت الباقي Time left: <b>'+left+'</b>');
+  const taskHtml=v.task?('<div class="dim">المهمة Task:</div>'
+    +'<div class="visual-task">'+esc(v.task)+'</div>'):'';
+  const lastHtml=v.last_action?('<div class="dim">آخر إجراء Last action:</div>'
+    +'<div class="visual-task">'+esc(v.last_action)+'</div>'):'';
+  const logLines=Array.isArray(v.log)?v.log.slice(-100):[];
+  const logHtml=logLines.length?('<div class="dim">السجل Log:</div>'
+    +'<pre class="visual-log">'+logLines.map(x=>esc(x)).join('\n')+'</pre>'):'';
+  const stopHtml='<button class="danger visual-stop" data-visual-stop="1">'
+    +'⏹ إيقاف جلسة الوكيل البصري Stop visual session</button>';
+  let html='';
+  if(state==='idle'){
+    html='<p class="dim">مفيش جلسة وكيل بصري شغالة. No visual session running.<br>'
+      +'وضع الإرشاد Guide بيقترح بس ومش بينفّذ، ووضع التحكم Drive بينفّذ نقر وكتابة '
+      +'بعد موافقتك هنا على الكمبيوتر.</p>';
+  }else if(state==='waiting_approval'){
+    html='<div class="warnbox">⏳ <b>طلب وكيل بصري مستني موافقتك — Visual agent request</b>'
+      +(info.length?('<div style="margin-top:8px">'+info.join('<br>')+'</div>'):'')
+      +taskHtml
+      +(mode==='drive'
+        ?'<p style="margin:8px 0 0">⚠️ الموافقة هتفتح الشاشة ووضع <b>Drive</b> هينفّذ نقر وكتابة على الكمبيوتر. '
+          +'Approving opens the screen and Drive will click/type.</p>'
+        :'<p style="margin:8px 0 0">الموافقة هتفتح الشاشة ووضع <b>Guide</b> هيقترح بس ومش هينفّذ. '
+          +'Approving opens the screen; Guide only proposes.</p>')
+      +'<div class="row" style="margin-top:12px">'
+      +'<button class="act" data-visual-decide="1">✅ أوافق Approve</button>'
+      +'<button class="danger" data-visual-decide="0">❌ أرفض Reject</button>'
+      +'</div></div>'+logHtml;
+  }else if(state==='running'||state==='waiting_confirmation'){
+    let pendingHtml='';
+    if(state==='waiting_confirmation'&&v.pending&&typeof v.pending==='object'){
+      const pLeft=fmtLeft(v.pending.left);
+      pendingHtml='<div class="errbox">⚠️ <b>إجراء خطير مستني تأكيدك — Destructive action, needs confirmation</b>'
+        +(v.pending.action?('<div class="dim" style="margin-top:8px">الإجراء Action:</div>'
+          +'<div class="visual-task visual-pending-action">'+esc(v.pending.action)+'</div>'):'')
+        +(v.pending.reason?('<div class="dim">السبب Reason:</div>'
+          +'<div class="visual-task visual-pending-action">'+esc(v.pending.reason)+'</div>'):'')
+        +(pLeft?('<div class="dim">باقي على القرار Time left: '+pLeft+'</div>'):'')
+        +'<div class="row" style="margin-top:12px">'
+        +'<button class="act" data-visual-confirm="1">✅ أوافق مرة واحدة Approve once</button>'
+        +'<button class="danger" data-visual-confirm="0">❌ أرفض Reject</button>'
+        +'</div></div>';
+    }else if(state==='waiting_confirmation'){
+      pendingHtml='<div class="warnbox">⏳ مستني تأكيدك على إجراء… '
+        +'Waiting for your confirmation…</div>';
+    }
+    html=pendingHtml
+      +'<div class="msg">👁️ <b>'+esc(VISUAL_STATES[state])+'</b>'
+      +(info.length?('<div style="margin-top:6px">'+info.join('<br>')+'</div>'):'')
+      +'</div>'+taskHtml+lastHtml+logHtml+stopHtml;
+  }else if(state==='done'){
+    html='<div class="okbox">✅ <b>الوكيل البصري خلّص — Done</b>'
+      +(info.length?('<div style="margin-top:8px">'+info.join('<br>')+'</div>'):'')
+      +taskHtml
+      +'<div class="dim">النتيجة Result:</div><div class="visual-task">'
+      +esc(v.result||'خلص من غير نتيجة مكتوبة.')+'</div></div>'+lastHtml+logHtml;
+  }else if(state==='ask_user'){
+    html='<div class="warnbox">❓ <b>الوكيل البصري محتاج ردك — Needs your input</b>'
+      +(info.length?('<div style="margin-top:8px">'+info.join('<br>')+'</div>'):'')
+      +taskHtml
+      +'<div class="visual-task">'+esc(v.result||v.error||'محتاج توضيح منك عشان يكمّل.')+'</div>'
+      +'</div>'+lastHtml+logHtml
+      +((visualSession!==null&&visualSession!=='')?stopHtml:'');
+  }else if(state==='error'){
+    html='<div class="errbox">❌ <b>الوكيل البصري وقف بخطأ — Error</b>'
+      +(info.length?('<div style="margin-top:8px">'+info.join('<br>')+'</div>'):'')
+      +taskHtml
+      +'<div class="visual-task">'+esc(v.error||v.result||'خطأ مش معروف.')+'</div>'
+      +'</div>'+lastHtml+logHtml;
+  }else if(state==='stopped'){
+    html='<div class="msg">⏹ <b>جلسة الوكيل البصري اتوقفت — Stopped</b>'
+      +(info.length?('<div style="margin-top:8px">'+info.join('<br>')+'</div>'):'')
+      +taskHtml
+      +((v.result||v.error)?('<div class="visual-task">'+esc(v.result||v.error)+'</div>'):'')
+      +'</div>'+lastHtml+logHtml;
+  }else{
+    html='<div class="msg">👁️ <b>'+esc(state)+'</b>'
+      +(info.length?('<div style="margin-top:6px">'+info.join('<br>')+'</div>'):'')
+      +'</div>'+taskHtml+lastHtml+logHtml;
+  }
+  if(html===lastVisualHtml)return;   // keep buttons/log scroll when unchanged
+  lastVisualHtml=html;
+  $('visualBody').innerHTML=html;
+  document.querySelectorAll('[data-visual-decide]').forEach(b=>b.onclick=()=>
+    visualDecide(b.dataset.visualDecide==='1'));
+  document.querySelectorAll('[data-visual-confirm]').forEach(b=>b.onclick=()=>
+    visualConfirm(b.dataset.visualConfirm==='1'));
+  document.querySelectorAll('[data-visual-stop]').forEach(b=>b.onclick=()=>visualStop());
+}
+async function visualPost(key,path,body,okMsg){
+  await once(key,async()=>{
+    const btns=[...document.querySelectorAll('#visualBody button')];
+    btns.forEach(b=>b.disabled=true);
+    try{
+      const r=await api(path,'POST',body);
+      toast(r.ok?okMsg:('ما نفعش: '+(r.j.error||r.status)));
+    }finally{
+      btns.forEach(b=>{if(b.isConnected)b.disabled=false});
+      lastVisualHtml='';   // force re-render with the fresh state
+      refresh();
+    }
+  });
+}
+function visualDecide(yes){
+  return visualPost('visual-decide','/api/visual/decide',
+    {session:visualSession,approve:yes},yes?'اتوافق وبدأ ✓':'اترفض');
+}
+function visualConfirm(yes){
+  return visualPost('visual-confirm','/api/visual/confirm',
+    {session:visualSession,approve:yes},yes?'اتوافق على الإجراء مرة واحدة ✓':'اترفض الإجراء');
+}
+function visualStop(){
+  // No confirm dialog here: Stop must work immediately, even during Drive.
+  return visualPost('visual-stop','/api/visual/stop',
+    {session:visualSession},'جلسة الوكيل البصري اتوقفت ⏹');
+}
+
+let refreshing=false;
+async function refresh(){
+  if(refreshing||document.hidden)return;
+  refreshing=true;
+  try{
+  // Visual status first: it stays allowed during Drive control, when most
+  // other local GET endpoints intentionally return 403. The visual card
+  // (and its Stop button) must keep updating in that state.
+  const v=await api('/api/visual/status');
+  let driveLocked=false;
+  if(v.ok&&v.j&&v.j.visual){
+    renderVisual(v.j.visual);
+    driveLocked=v.j.visual.mode==='drive'
+      &&['running','waiting_confirmation'].includes(v.j.visual.state);
+  }
+  if(driveLocked){
+    // Expected lockdown, not a disconnect: keep the last data in the other
+    // cards, skip the 403 endpoints entirely, and never toast about it.
+    $('connDot').className='dot rec';
+    $('connTxt').textContent='تحكم Drive شغال — أقسام مقفولة مؤقتًا';
+    $('screenDot').className='dot rec';
+    $('screenTxt').textContent='تحكم Drive شغال — الإيقاف من كارت الوكيل البصري';
+    return;
+  }
+  const s=await api('/api/status');
+  if(s.ok){
+    $('connDot').className='dot on';
+    $('connTxt').textContent=(s.j.host||'الكمبيوتر')+' · منفذ '+(s.j.port||'');
+    if(s.j.app)$('appName').textContent='🌉 '+s.j.app;
+    if(s.j.version)$('appVersion').textContent='v'+s.j.version;
+    const sc=s.j.screen||{};
+    $('screenDot').className='dot'+(sc.on?' rec':'');
+    $('screenTxt').textContent=sc.on?('شغالة لـ '+(sc.by||'')+' · باقي '+Math.round((sc.left||0)/60)+' دقيقة · صور '+(sc.frames||0)):'مقفولة';
+    $('statusBox').textContent=JSON.stringify(s.j,null,2);
+  }else if(s.status===403){
+    // Drive-control lockdown (visual status may have failed this round):
+    // not a disconnect, and no toast — the visual card above still updated.
+    $('connDot').className='dot rec';
+    $('connTxt').textContent='تحكم Drive شغال — أقسام مقفولة مؤقتًا';
+  }else{$('connDot').className='dot';$('connTxt').textContent='مش متصل';}
+  // Everything below only updates on success: a 403 during Drive control
+  // keeps the last shown data and never toasts.
+  const c=await api('/api/clients');
+  if(c.ok){
+    const list=(c.j.clients||[]).filter(x=>!x.revoked);
+    $('clientsN').textContent=list.length;
+    const keep=$('screenClient').value;
+    $('screenClient').innerHTML=list.map(x=>
+      `<option value="${esc(x.id)}">${esc(x.name||x.id)}</option>`).join('');
+    if(list.some(x=>x.id===keep))$('screenClient').value=keep;
+    $('clientsList').innerHTML=list.length?list.map(x=>
+      `<div class="msg">📱 <b>${esc(x.name||x.id)}</b> · ${esc(x.mode||'')}
+       <span class="dim">${esc(x.last_seen||'')} ${esc(x.last_ip||'')}</span>
+       <div class="row" style="margin-top:6px">
+       <button class="danger" data-revoke="${esc(x.id)}" data-name="${esc(x.name||x.id)}">إلغاء الربط</button>
+       </div></div>`).join('')
+      :'<p class="dim">مفيش أجهزة مربوطة.</p>';
+    document.querySelectorAll('[data-revoke]').forEach(b=>b.onclick=()=>revokeClient(b));
+  }
+  const g=await api('/api/gemini');
+  if(g.ok){
+    const on=!!(g.j.gemini&&g.j.gemini.on);
+    if(document.activeElement!==$('gemToggle')&&!busy.has('gem'))
+      $('gemToggle').checked=on;
+    $('gemTxt').textContent=on?'شغال':'مقفول';
+    $('gemNote').textContent=(g.j.gemini&&g.j.gemini.note)||'';
+  }
+  const a=await api('/api/approvals');
+  if(a.ok){
+    const rows=a.j.approvals||[];
+    $('apprBadge').hidden=!rows.length;$('apprBadge').textContent=rows.length;
+    $('approvals').innerHTML=rows.length?rows.map(r=>
+      `<div class="msg">⚠️ <b>${esc(r.name||r.via||'')}</b>
+       ${r.danger?'<span class="badge">'+esc(r.danger)+'</span>':''}
+       <pre>${esc(r.cmd)}</pre>
+       <div class="dim">${esc(r.cwd||'')}</div>
+       <div class="row"><button class="act" data-decide="${esc(r.request)}" data-yes="1">✅ أوافق</button>
+       <button class="danger" data-decide="${esc(r.request)}" data-yes="0">❌ أرفض</button>
+       <span class="dim">باقي ${r.left} ثانية</span></div></div>`).join('')
+      :'<p class="dim">مفيش موافقات مستنية.</p>';
+    document.querySelectorAll('[data-decide]').forEach(b=>b.onclick=()=>
+      decide(b.dataset.decide,b.dataset.yes==='1'));
+  }
+  const p=await api('/api/pair/list');
+  if(p.ok){
+    const rows=p.j.pending||[];
+    $('pairBadge').hidden=!rows.length;$('pairBadge').textContent=rows.length;
+    $('pairList').innerHTML=rows.length?rows.map(r=>
+      `<div class="msg">📱 <b>${esc(r.name||'جهاز')}</b>
+       <span class="dim">${esc(r.ip||'')} · باقي ${r.expires_in??''} ثانية</span>
+       <div class="row"><button class="act" data-pair="${esc(r.pair_id||r.id)}" data-yes="1">✅ اربط</button>
+       <button class="danger" data-pair="${esc(r.pair_id||r.id)}" data-yes="0">❌ ارفض</button>
+       </div></div>`).join(''):'<p class="dim">مفيش طلبات ربط.</p>';
+    document.querySelectorAll('[data-pair]').forEach(b=>b.onclick=()=>
+      pairDecide(b.dataset.pair,b.dataset.yes==='1'));
+  }
+  const sa=await api('/api/screen/asks');
+  if(sa.ok)$('screenAsks').textContent=sa.j.count?('طلب مشاركة من: '+
+    (sa.j.asks||[]).map(x=>x.name).join('، ')):'';
+  const j=await api('/api/jobs');
+  if(j.ok)$('jobs').innerHTML=(j.j.jobs||[]).slice(0,10).map(x=>
+    `<div class="msg">#${x.id} · ${esc(x.status)} <span class="dim">${esc(x.cmd||'')}</span></div>`
+    ).join('')||'<p class="dim">لسه مفيش شغلانات.</p>';
+  }finally{refreshing=false}
+}
+async function decide(req,yes){
+  await once('decide-'+req,async()=>{
+    const r=await api('/api/approve','POST',{request:req,approve:yes,ok:yes});
+    if(r.ok)toast(yes?'اتوافق وبدأ ✓':'اترفض');
+    else if(r.status===409)toast('الكارت ده اتقرر أو ما بدأش: '+(r.j.error||''));
+    else if(r.status===404)toast('الكارت خلص وقته');
+    else toast('ما نفعش: '+(r.j.error||r.status));
+    refresh();
+  });
+}
+async function pairDecide(id,yes){
+  await once('pair-'+id,async()=>{
+    const r=await api('/api/pair/decide','POST',{pair_id:id,approve:yes});
+    if(r.ok)toast(r.j.already_decided?'الطلب ده اتقرر قبل كده':(yes?'اتربط ✓':'اترفض'));
+    else if(r.status===410)toast('طلب الربط خلص وقته — اطلب من الموبايل تاني');
+    else toast('ما نفعش: '+(r.j.error||r.status));
+    refresh();
+  });
+}
+async function revokeClient(btn){
+  if(!confirm('إلغاء ربط '+btn.dataset.name+'؟ هيتوقف شغله الجاري كمان.'))return;
+  await once('revoke-'+btn.dataset.revoke,async()=>{
+    const r=await api('/api/clients/revoke','POST',{id:btn.dataset.revoke});
+    toast(r.ok?('اتلغى الربط ✓ (شغلانات وقفت: '+(r.j.killed||0)+')')
+              :('ما نفعش: '+(r.j.error||r.status)));
+    refresh();
+  });
+}
+function updateScreenModeUI(){
+  const mode=$('screenMode').value;
+  const btn=$('screenStartBtn');
+  $('screenMode').classList.toggle('drive',mode==='drive');
+  btn.className=mode==='drive'?'danger':'act';
+  btn.textContent=mode==='drive'?'⚠️ افتح تحكم Drive ٣٠ دقيقة'
+    :mode==='guide'?'افتح إرشاد Guide ٣٠ دقيقة'
+    :'افتح مشاهدة Watch ٣٠ دقيقة';
+  $('screenModeNote').textContent=mode==='drive'
+    ?'⚠️ وضع Drive: لمس الموبايل / الوكيل يقدر ينقر ويكتب على الكمبيوتر لمدة ٣٠ دقيقة. '
+     +'Drive lets phone touch / the agent click and type on this PC for 30 minutes.'
+    :mode==='guide'
+    ?'وضع Guide: إرشاد واقتراحات بس لمدة ٣٠ دقيقة — مفيش تنفيذ ولا نقر ولا كتابة. '
+     +'Guide only proposes; it never executes.'
+    :'وضع Watch: مشاهدة الشاشة بس لمدة ٣٠ دقيقة — مفيش تنفيذ ولا نقر ولا كتابة. '
+     +'Watch is view-only; it never executes.';
+}
+$('screenMode').addEventListener('change',updateScreenModeUI);
+updateScreenModeUI();
+async function screenStart(){
+  const id=$('screenClient').value;
+  if(!id){toast('اختار جهاز مربوط الأول');return;}
+  const mode=['watch','guide','drive'].includes($('screenMode').value)
+    ?$('screenMode').value:'watch';
+  if(mode==='drive'&&!confirm(
+    '⚠️ تحذير وضع التحكم Drive\n\n'
+    +'لمس الموبايل / الوكيل هيقدر ينقر ويكتب على الكمبيوتر ده لمدة ٣٠ دقيقة، '
+    +'زي ما يكون قاعد قدام الجهاز بالظبط.\n'
+    +'Drive lets phone touch / the agent click and type on this PC for 30 minutes.\n\n'
+    +'متأكد إنك عاوز تفتح التحكم؟'))return;
+  await once('screen-start',async()=>{
+    $('screenStartBtn').disabled=true;
+    try{
+      const r=await api('/api/screen/start','POST',{client:id,minutes:30,mode});
+      toast(r.ok?('المشاركة اتفتحت ✓ ('+mode+' · ٣٠ دقيقة)')
+                :(r.j.error||'ما اتفتحتش'));
+    }finally{$('screenStartBtn').disabled=false;refresh();}
+  });
+}
+async function screenStop(){
+  await once('screen-stop',async()=>{
+    $('screenStopBtn').disabled=true;
+    try{
+      const r=await api('/api/screen/stop','POST',{});
+      toast(r.ok?'المشاركة اتقفلت'
+        :r.status===403?'مقفول أثناء تحكم Drive — استخدم زرار إيقاف جلسة الوكيل البصري فوق'
+        :('ما نفعش: '+(r.j.error||r.status)));
+    }finally{$('screenStopBtn').disabled=false;refresh();}
+  });
+}
+async function stopBridge(){
+  if(!confirm('توقف برنامج Bridge Control على الكمبيوتر؟'))return;
+  await api('/api/stop','POST',{});$('connTxt').textContent='اتوقف';
+  toast('البرنامج اتوقف');
+}
+$('gemToggle').onchange=e=>once('gem',async()=>{
+  const want=e.target.checked;
+  const r=await api(want?'/api/gemini/on':'/api/gemini/off','POST',{});
+  if(!r.ok){toast(r.j.error||'جيميناي ما اشتغلش');e.target.checked=!want;}
+  else toast(want?'طلب جيميناي اتبعت للموبايل ✓':'طلب جيميناي اتقفل');
+  refresh();
+});
+async function pollJob(id){
+  let misses=0;
+  for(let i=0;i<900;i++){
+    await new Promise(f=>setTimeout(f,700));
+    const j=await api('/api/job/'+id);
+    if(!j.ok){
+      if(j.status===404){$('cmdOut').textContent='الشغلانة مش موجودة (يمكن اتشالت من القايمة القديمة)';return;}
+      if(++misses>=5){$('cmdOut').textContent='الاتصال وقع وأنا بتابع الشغلانة #'+id+' — بص عليها في آخر الشغلانات';return;}
+      continue;
+    }
+    misses=0;
+    $('cmdOut').textContent=(j.j.output||'')||
+      (j.j.status==='running'?'بيشتغل…':'(مفيش مخرجات)');
+    if(j.j.status!=='running'){
+      $('cmdOut').textContent+='\n['+j.j.status+' — exit '+(j.j.exit??'—')+']';
+      return;
+    }
+  }
+  $('cmdOut').textContent+='\n(لسه شغال — تابع من آخر الشغلانات)';
+}
+async function execCmd(){
+  const cmd=$('cmdBox').value.trim();if(!cmd)return;
+  await once('exec',async()=>{
+    $('execBtn').disabled=true;
+    $('cmdOut').hidden=false;$('copyOut').hidden=true;
+    $('cmdOut').textContent='بيشتغل…';
+    try{
+      let r=await api('/api/exec','POST',{cmd});
+      // 409 needs_confirm: a card is waiting on this page. Keep asking with
+      // the same request id until it is approved, refused, or expires.
+      for(let i=0;r.status===409&&r.j.needs_confirm&&r.j.request&&i<240;i++){
+        $('cmdOut').textContent='مستني موافقتك من تبويب «أوامر وموافقات»… باقي '+(r.j.left||'')+' ثانية';
+        refresh();
+        await new Promise(f=>setTimeout(f,1000));
+        r=await api('/api/exec','POST',{cmd,confirm:r.j.request});
+      }
+      if(!r.ok){
+        $('cmdOut').textContent=r.j.refused?'اترفض من صفحة الكمبيوتر'
+          :r.j.expired?'الكارت خلص وقته — نفّذ تاني'
+          :('مرفوض: '+(r.j.error||r.status));
+        return;
+      }
+      if(r.j.chat){$('cmdOut').textContent=r.j.note||'';return;}
+      if(r.j.id==null){$('cmdOut').textContent='الأمر ما بدأش — جرّب تاني';return;}
+      await pollJob(r.j.id);
+    }finally{
+      $('execBtn').disabled=false;$('copyOut').hidden=false;refresh();
+    }
+  });
+}
+async function loadFiles(){
+  const r=await api('/api/files/list');
+  if(!r.ok){$('filesNote').textContent='مش عارف أجيب القايمة';return;}
+  const rows=r.j.files||[];
+  $('filesNote').textContent=rows.length+' ملف · '+ (r.j.folder||'');
+  $('filesBody').innerHTML=rows.map(f=>
+    `<tr><td>📄 ${esc(f.name)}</td><td>${human(f.size)}</td>
+     <td><a href="/api/files/download?name=${encodeURIComponent(f.name)}">⬇ تنزيل</a></td></tr>`
+    ).join('');
+}
+async function uploadFile(){
+  const f=$('filePick').files[0];
+  if(!f){toast('اختار ملف الأول');return;}
+  await once('upload',async()=>{
+    $('filesNote').textContent='بيرفع '+f.name+'…';
+    try{
+      const r=await fetch('/api/files/upload',{method:'POST',
+        headers:{'X-Bridge-Csrf':CSRF,'X-Filename':encodeURIComponent(f.name),
+                 'Content-Type':f.type||'application/octet-stream'},body:f});
+      let j={};try{j=await r.json()}catch(e){}
+      $('filesNote').textContent=r.ok?('اترفع ✓ باسم '+(j.name||f.name))
+        :('الرفع فشل: '+(j.error||r.status));
+    }catch(e){$('filesNote').textContent='الرفع فشل: الاتصال وقع';}
+    loadFiles();
+  });
+}
+
+/* ---- Platform & Keys (المنصة والمفاتيح) ---- */
+const PROVIDER_DEFAULTS={
+  offline:{base_url:'',model:''},
+  telegram:{base_url:'',model:''},
+  gemini:{base_url:'https://generativelanguage.googleapis.com/v1beta',model:'gemini-3.5-flash-lite'},
+  openai:{base_url:'https://api.openai.com/v1',model:'gpt-4o-mini'},
+  anthropic:{base_url:'https://api.anthropic.com/v1',model:'claude-3-5-sonnet-latest'},
+  deepseek:{base_url:'https://api.deepseek.com',model:'deepseek-chat'},
+  openrouter:{base_url:'https://openrouter.ai/api/v1',model:'openai/gpt-4o-mini'},
+  claude:{base_url:'https://api.anthropic.com/v1',model:'claude-3-5-sonnet-latest'},
+  custom:{base_url:'',model:''}
+};
+const PROVIDER_FIELDS={
+  offline:[],
+  telegram:['telegram_note','bot_name','bot_token','allowed_chat_id'],
+  gemini:['api_key','base_url','model'],
+  openai:['api_key','base_url','model'],
+  anthropic:['api_key','base_url','model'],
+  deepseek:['api_key','base_url','model'],
+  openrouter:['api_key','base_url','model'],
+  claude:['api_key','base_url','model'],
+  custom:['api_key','base_url','model']
+};
+let provDirty=false,provLoaded=false;
+function provPlatform(){return $('provPlatform').value}
+function applyProviderFields(){
+  const show=PROVIDER_FIELDS[provPlatform()]||[];
+  document.querySelectorAll('[data-prov]').forEach(el=>{
+    el.style.display=show.includes(el.dataset.prov)?'':'none';
+  });
+  const d=PROVIDER_DEFAULTS[provPlatform()]||{base_url:'',model:''};
+  $('provBaseUrl').placeholder=d.base_url||'https://…';
+  $('provModel').placeholder=d.model||'';
+  $('provBaseUrlHint').textContent=provPlatform()==='custom'
+    ?'لازم رابط وموديل. http مسموح بس لـ localhost أو شبكة خاصة. Custom requires a base URL and model; http only for localhost / private LAN.'
+    :'الافتراضي: '+(d.base_url||'—')+' · سيبه زي ما هو لو مش عارف. Default shown; leave it unless you know better.';
+}
+function fillProviderDefaults(){
+  // On a platform switch, an empty field or another platform's default
+  // becomes this platform's default; a value the user typed stays.
+  const d=PROVIDER_DEFAULTS[provPlatform()]||{base_url:'',model:''};
+  const knownBase=Object.values(PROVIDER_DEFAULTS).map(x=>x.base_url);
+  const knownModel=Object.values(PROVIDER_DEFAULTS).map(x=>x.model);
+  if(!$('provBaseUrl').value.trim()||knownBase.includes($('provBaseUrl').value.trim()))
+    $('provBaseUrl').value=d.base_url;
+  if(!$('provModel').value.trim()||knownModel.includes($('provModel').value.trim()))
+    $('provModel').value=d.model;
+}
+function renderProviderHints(c){
+  $('provApiKeyHint').textContent=c&&c.api_key_set
+    ?'محفوظ Saved: '+c.api_key_hint+' — سيب الخانة فاضية عشان يفضل. Leave blank to keep it.'
+    :'لسه مفيش مفتاح محفوظ. No key saved yet.';
+  $('provBotTokenHint').textContent=c&&c.bot_token_set
+    ?'محفوظ Saved: '+c.bot_token_hint+' — سيب الخانة فاضية عشان يفضل. Leave blank to keep it.'
+    :'لسه مفيش توكن محفوظ. No bot token saved yet.';
+  $('provNote').textContent=c&&c.updated_at
+    ?('آخر حفظ Last saved: '+(typeof c.updated_at==='number'
+      ?new Date(c.updated_at).toLocaleString():c.updated_at)):'';
+}
+async function loadProviders(force){
+  if(provLoaded&&!force&&provDirty)return;
+  const r=await api('/api/config/providers');
+  if(!r.ok){$('provNote').textContent='ما عرفتش أجيب الإعدادات: '+(r.j.error||r.status);return;}
+  const c=r.j.providers||r.j.config||{};
+  if(r.j.app)$('appName').textContent='🌉 '+r.j.app;
+  if(r.j.version)$('appVersion').textContent='v'+r.j.version;
+  $('provPlatform').value=PROVIDER_FIELDS[c.platform]?c.platform:'offline';
+  $('provBotName').value=c.bot_name||'';
+  $('provApiKey').value='';$('provBotToken').value='';
+  $('provChatId').value=c.allowed_chat_id||'';
+  $('provBaseUrl').value=c.base_url||'';
+  $('provModel').value=c.model||'';
+  $('provSync').checked=!!c.sync_keys_with_phone;
+  applyProviderFields();renderProviderHints(c);
+  provDirty=false;provLoaded=true;
+}
+async function saveProviders(){
+  await once('prov-save',async()=>{
+    const platform=provPlatform();
+    const show=PROVIDER_FIELDS[platform]||[];
+    const body={platform,sync_keys_with_phone:$('provSync').checked};
+    if(show.includes('bot_name'))body.bot_name=$('provBotName').value.trim();
+    if(show.includes('allowed_chat_id'))body.allowed_chat_id=$('provChatId').value.trim();
+    if(show.includes('base_url'))body.base_url=$('provBaseUrl').value.trim();
+    if(show.includes('model'))body.model=$('provModel').value.trim();
+    // Blank secret = keep the saved one (the server also preserves blanks).
+    if(show.includes('api_key')&&$('provApiKey').value.trim())
+      body.api_key=$('provApiKey').value.trim();
+    if(show.includes('bot_token')&&$('provBotToken').value.trim())
+      body.bot_token=$('provBotToken').value.trim();
+    $('provSaveBtn').disabled=true;
+    try{
+      const r=await api('/api/config/providers','POST',body);
+      if(!r.ok){toast('ما اتحفظش: '+(r.j.error||r.status));return;}
+      $('provApiKey').value='';$('provBotToken').value='';
+      provDirty=false;
+      renderProviderHints(r.j.providers||r.j.config||{});
+      toast('إعدادات المنصة اتحفظت ✓ Platform settings saved');
+    }finally{$('provSaveBtn').disabled=false;}
+  });
+}
+async function clearProviderKeys(){
+  if(!confirm('مسح مفتاح API وتوكن البوت المحفوظين على الكمبيوتر؟\n'
+    +'Clear the saved API key and bot token on this PC?'))return;
+  await once('prov-clear',async()=>{
+    $('provClearBtn').disabled=true;
+    try{
+      const r=await api('/api/config/providers','POST',{clear_keys:true});
+      if(!r.ok){toast('المسح ما نفعش: '+(r.j.error||r.status));return;}
+      $('provApiKey').value='';$('provBotToken').value='';
+      renderProviderHints(r.j.providers||r.j.config||{});
+      toast('المفاتيح اتمسحت ✓ Keys cleared');
+    }finally{$('provClearBtn').disabled=false;}
+  });
+}
+$('provPlatform').addEventListener('change',()=>{
+  provDirty=true;fillProviderDefaults();applyProviderFields();
+});
+['provBotName','provApiKey','provBotToken','provChatId','provBaseUrl','provModel','provSync']
+  .forEach(id=>$(id).addEventListener('input',()=>{provDirty=true;}));
+document.querySelectorAll('[data-show]').forEach(b=>b.onclick=()=>{
+  const input=$(b.dataset.show);
+  const showing=input.type==='text';
+  input.type=showing?'password':'text';
+  b.textContent=showing?'👁 إظهار Show':'🙈 إخفاء Hide';
+});
+applyProviderFields();
+
+loadProviders();
+refresh();setInterval(refresh,4000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
+</script>
+</body>
+</html>
