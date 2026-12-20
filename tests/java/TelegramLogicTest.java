@@ -14,8 +14,12 @@ public final class TelegramLogicTest {
         check(!TelegramLogic.validChatId(""), "empty rejected");
 
         check(TelegramLogic.authorized(42, 42, 42, true), "authorized");
-        check(TelegramLogic.authorized(42, 42, 0, false),
-                "authorized without from");
+        check(!TelegramLogic.authorized(42, 42, 0, false),
+                "private chat without sender rejected");
+        check(TelegramLogic.parseChatId("١٢٣٤٥") == 12345,
+                "arabic-indic chat id");
+        check(TelegramLogic.route("وقف الفيديو")
+                == TelegramLogic.Route.PLAIN, "arabic task not stop");
         check(!TelegramLogic.authorized(42, 43, 43, true),
                 "wrong chat silently rejected");
         check(!TelegramLogic.authorized(42, 42, 43, true),

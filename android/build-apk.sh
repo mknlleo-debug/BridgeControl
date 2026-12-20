@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build Bridge Control 1.74.0 without Gradle: aapt2 + javac + d8 + zipalign + apksigner.
+# Build Bridge Control 1.75.6 without Gradle: aapt2 + javac + d8 + zipalign + apksigner.
 # Set KEYSTORE=/path/to/your.keystore (and STORE_PASS/KEY_PASS/KEY_ALIAS)
 # to sign as an in-place update. Without it, a throwaway debug key is created
 # in /tmp; that APK will NOT install over a differently signed copy.
@@ -8,7 +8,7 @@ set -eu
 APP_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT_DIR=$(CDPATH= cd -- "$APP_DIR/../.." && pwd)
 OUT=${BUILD_OUT:-/tmp/bridgecontrol-174-build}
-APK_OUT=${APK_OUT:-"$ROOT_DIR/phone-app/BridgeControl-1.74.0-universal.apk"}
+APK_OUT=${APK_OUT:-"$ROOT_DIR/phone-app/BridgeControl-1.75.6-universal.apk"}
 JAVA_HOME=${JAVA_HOME:-"$HOME/tools/jdk17"}
 ANDROID_HOME=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-"$HOME/Android/Sdk"}}
 export JAVA_HOME ANDROID_HOME

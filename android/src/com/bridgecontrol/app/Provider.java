@@ -5,9 +5,7 @@ import android.content.Context;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
@@ -76,6 +74,18 @@ public class Provider {
     /** Vision (screenshot JPEG + prompt), JSON reply expected. */
     static String vision(Context c, byte[] jpeg, String prompt)
             throws Exception {
+        String p = Store.providerPlatform(c);
+        String model = Store.providerModel(c).toLowerCase(
+                java.util.Locale.US);
+        // DeepSeek's chat models reject image_url parts; sending the
+        // screenshot anyway only earns a 400 and leaks the frame to an
+        // endpoint that cannot use it. Vision-named models may pass.
+        if ("deepseek".equals(p) && !model.contains("vl")
+                && !model.contains("vision"))
+            throw new Exception("DeepSeek بالموديل ده مش بيقرأ صور — "
+                    + "التحكم البصري محتاج منصة/موديل بيدعم الرؤية "
+                    + "(Gemini أو OpenAI أو Claude أو موديل VL). "
+                    + "الشات النصي شغال عادي.");
         return ask(c, prompt, jpeg, true, 60000);
     }
 
@@ -88,10 +98,11 @@ public class Provider {
         String base = Store.providerBaseUrl(c);
         String model = Store.providerModel(c);
         String key = Store.providerApiKey(c);
-        if (!Api.cleartextAllowed(base))
+        if (!baseUrlOk(platform, base) || !modelOk(model))
             throw new Exception("عنوان المنصة لازم يكون https (أو عنوان "
-                    + "شبكة محلية) عشان المفتاح ما يمشيش من غير تشفير — "
-                    + "راجعه من الإعدادات > المنصة والمفاتيح.");
+                    + "شبكة محلية لمنصة Custom بس) ومن غير اسم مستخدم أو "
+                    + "علامة استفهام، واسم الموديل من غير مسافات — "
+                    + "راجعهم من الإعدادات > المنصة والمفاتيح.");
         if ("gemini".equals(platform))
             return gemini(base, model, key, prompt, jpeg, jsonMode,
                     readTimeoutMs);
@@ -99,6 +110,39 @@ public class Provider {
             return claude(base, model, key, prompt, jpeg, readTimeoutMs);
         return openAiCompatible(platform, base, model, key, prompt, jpeg,
                 jsonMode, readTimeoutMs);
+    }
+
+    /**
+     * Endpoint the key may travel to: https, or plain http only to a
+     * private address for a custom (local model) endpoint — the same
+     * rule the PC applies. No login, query, or fragment in the URL:
+     * those are where secrets leak into logs.
+     */
+    static boolean baseUrlOk(String platform, String base) {
+        if (base == null || base.trim().length() == 0) return false;
+        String b = base.trim();
+        if (!Api.cleartextAllowed(b)) return false;
+        try {
+            java.net.URI u = new java.net.URI(b);
+            if (u.getUserInfo() != null || u.getRawQuery() != null
+                    || u.getRawFragment() != null) return false;
+            String scheme = u.getScheme() == null ? ""
+                    : u.getScheme().toLowerCase(java.util.Locale.US);
+            if ("http".equals(scheme) && !"custom".equals(platform))
+                return false;
+            return "http".equals(scheme) || "https".equals(scheme);
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Model names go into a URL path: no spaces, query, or traversal. */
+    static boolean modelOk(String model) {
+        if (model == null) return false;
+        String m = model.trim();
+        return m.length() > 0 && m.length() <= 128
+                && m.matches("[A-Za-z0-9][A-Za-z0-9._:/-]*")
+                && m.indexOf("..") < 0 && !m.endsWith("/");
     }
 
     // ------------------------------------------------------------ gemini
@@ -334,6 +378,10 @@ public class Provider {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(url).openConnection();
+            // The API key is in a header: never follow a redirect
+            // that could carry it to another host.
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("User-Agent", Api.UA);
             conn.setRequestMethod("POST");
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(readTimeoutMs);
@@ -343,6 +391,7 @@ public class Provider {
             for (Map.Entry<String, String> h : headers.entrySet())
                 conn.setRequestProperty(h.getKey(), h.getValue());
             byte[] payload = body.toString().getBytes("UTF-8");
+            conn.setFixedLengthStreamingMode(payload.length);
             try (OutputStream os = conn.getOutputStream()) {
                 os.write(payload);
                 os.flush();
@@ -351,17 +400,14 @@ public class Provider {
             r.code = conn.getResponseCode();
             InputStream in = r.ok() ? conn.getInputStream()
                     : conn.getErrorStream();
-            StringBuilder sb = new StringBuilder();
-            if (in != null) {
-                try (BufferedReader br = new BufferedReader(
-                        new InputStreamReader(in, "UTF-8"))) {
-                    String line;
-                    while ((line = br.readLine()) != null) sb.append(line);
-                }
-            }
-            r.body = sb.toString();
+            // Capped streaming read (4 MiB is far beyond a 2048-token
+            // reply): an unbounded readLine could OOM on one huge line.
+            r.body = Api.readBodyCapped(in, 4 * 1024 * 1024);
             return r;
         } catch (java.io.IOException e) {
+            if ("response too large".equals(e.getMessage()))
+                throw new Exception("رد المنصة كبير أوي — اترفض عشان "
+                        + "ما يعلّقش الموبايل، جرّب تاني");
             throw new Exception("ما وصلتش للمنصة من الموبايل — اتأكد من "
                     + "النت وعنوان المنصة والمفتاح وجرّب تاني");
         } finally {
@@ -390,8 +436,9 @@ public class Provider {
         JSONObject json = r.json();
         if (json != null) {
             JSONObject err = json.optJSONObject("error");
-            msg = err == null ? "" : err.optString("message", "");
-            if (msg.length() == 0) msg = json.optString("message", "");
+            Object mv = err == null ? null : err.opt("message");
+            if (!(mv instanceof String)) mv = json.opt("message");
+            msg = mv instanceof String ? (String) mv : "";
         }
         if (key != null && key.length() > 0) msg = msg.replace(key, "•••");
         if (msg.length() > 140) msg = msg.substring(0, 140);

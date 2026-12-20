@@ -16,6 +16,19 @@ public final class TelegramLogic {
     public static long parseChatId(String value) {
         if (value == null) return 0;
         String v = value.trim();
+        StringBuilder folded = new StringBuilder(v.length());
+        for (int i = 0; i < v.length(); i++) {
+            char ch = v.charAt(i);
+            if (ch >= '\u0660' && ch <= '\u0669')
+                ch = (char) ('0' + ch - '\u0660');
+            else if (ch >= '\u06f0' && ch <= '\u06f9')
+                ch = (char) ('0' + ch - '\u06f0');
+            else if (Character.isWhitespace(ch) || ch == '\u00a0')
+                continue;
+            folded.append(ch);
+        }
+        v = folded.toString();
+        if (v.length() > 1 && v.charAt(0) == '+') v = v.substring(1);
         if (!v.matches("-?[0-9]+")) return 0;
         try {
             long id = Long.parseLong(v);
@@ -30,6 +43,16 @@ public final class TelegramLogic {
     }
 
     /**
+     * Bot token shape only (digits, colon, secret): anything with a
+     * slash, space, or URL punctuation must never reach the request
+     * path, where it could rewrite the endpoint.
+     */
+    public static boolean validBotToken(String value) {
+        return value != null
+                && value.trim().matches("[0-9]{5,}:[A-Za-z0-9_-]{20,}");
+    }
+
+    /**
      * Authorization: the chat must exactly match allowed_chat_id.
      * For a private chat (positive id), a supplied sender must be that
      * same user. For an explicitly configured group (negative id), a
@@ -40,7 +63,7 @@ public final class TelegramLogic {
     public static boolean authorized(long allowedChatId, long chatId,
                                      long fromId, boolean hasFrom) {
         if (allowedChatId == 0 || chatId != allowedChatId) return false;
-        if (allowedChatId > 0) return !hasFrom || fromId == allowedChatId;
+        if (allowedChatId > 0) return hasFrom && fromId == allowedChatId;
         return hasFrom && fromId > 0;
     }
 
@@ -53,19 +76,19 @@ public final class TelegramLogic {
         if (at > 0) first = first.substring(0, at);
         String low = first.toLowerCase(Locale.US);
         if (low.equals("/status") || low.equals("/حالة")
-                || first.equals("حالة") || first.equals("الحالة"))
+                || t.equals("حالة") || t.equals("الحالة"))
             return Route.STATUS;
         if (low.equals("/screen") || low.equals("/screenshot")
-                || low.equals("/شاشة") || first.equals("شاشة")
-                || first.equals("لقطة") || first.equals("لقطة-شاشة"))
+                || low.equals("/شاشة") || t.equals("شاشة")
+                || t.equals("لقطة") || t.equals("لقطة-شاشة"))
             return Route.SCREEN;
         if (low.equals("/stop") || low.equals("/إيقاف")
-                || low.equals("/ايقاف") || first.equals("إيقاف")
-                || first.equals("ايقاف") || first.equals("وقف"))
+                || low.equals("/ايقاف") || t.equals("إيقاف")
+                || t.equals("ايقاف") || t.equals("وقف"))
             return Route.STOP;
         if (low.equals("/help") || low.equals("/start")
-                || low.equals("/مساعدة") || first.equals("مساعدة")
-                || first.equals("المساعدة"))
+                || low.equals("/مساعدة") || t.equals("مساعدة")
+                || t.equals("المساعدة"))
             return Route.HELP;
         return Route.PLAIN;
     }

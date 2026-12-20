@@ -55,9 +55,55 @@ public class PollService extends Service {
     volatile boolean alive = true;
     Thread worker;
     Thread telegramWorker;
+    /**
+     * Bumped whenever Telegram listening is stopped or its config
+     * changes under the polling thread. The thread captures the
+     * generation before a long poll / command and abandons the
+     * result if it moved: a stop must take effect at once, not after
+     * the current 25-second poll or 5-minute job wait finishes.
+     */
+    volatile int telegramGen = 0;
+    static volatile PollService instance;
     final TelegramLogic.RateLimiter telegramRate =
             new TelegramLogic.RateLimiter();
     ExecutorService queue;
+    /** PLAIN/SCREEN work runs here so getUpdates stays responsive
+     *  and /stop + /status are handled immediately on the poll thread. */
+    final ExecutorService telegramCmd =
+            Executors.newSingleThreadExecutor(r -> {
+                Thread th = new Thread(r, "telegram-cmd");
+                th.setDaemon(true);
+                return th;
+            });
+    /** Every queued/running Telegram command, so /stop cancels them
+     *  all — not only the most recently submitted one. */
+    final java.util.Set<java.util.concurrent.Future<?>> telegramCmdFutures =
+            Collections.newSetFromMap(
+                    new java.util.concurrent.ConcurrentHashMap<>());
+
+    void submitTelegramCmd(Runnable task) {
+        final java.util.concurrent.atomic.AtomicReference<
+                java.util.concurrent.Future<?>> self =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.Future<?> f = telegramCmd.submit(() -> {
+            try {
+                task.run();
+            } finally {
+                java.util.concurrent.Future<?> me = self.get();
+                if (me != null) telegramCmdFutures.remove(me);
+            }
+        });
+        self.set(f);
+        telegramCmdFutures.add(f);
+        if (f.isDone()) telegramCmdFutures.remove(f);
+    }
+
+    void cancelTelegramCmds() {
+        for (java.util.concurrent.Future<?> f
+                : new ArrayList<>(telegramCmdFutures))
+            f.cancel(true);
+        telegramCmdFutures.clear();
+    }
     final java.util.concurrent.atomic.AtomicBoolean approvedQueued =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     final java.util.Map<String, Long> boardBackoffUntil =
@@ -67,6 +113,7 @@ public class PollService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        instance = this;
         queue = Executors.newSingleThreadExecutor();
         ensurePcKey();
         startForegroundNow();
@@ -100,9 +147,44 @@ public class PollService extends Service {
         return "1".equals(Store.get(this, "board_on", "0"));
     }
 
+    /**
+     * Stop/change Telegram work NOW: invalidate the current
+     * generation and disconnect the in-flight long poll so the
+     * polling thread wakes immediately and discards its result.
+     * Safe to call when the service is not running.
+     */
+    static void pokeTelegram() {
+        PollService svc = instance;
+        if (svc != null) {
+            svc.telegramGen++;
+            svc.cancelTelegramCmds();
+        }
+        TelegramClient.cancelActive();
+    }
+
+    boolean telegramStill(int gen, String stamp) {
+        return alive && gen == telegramGen
+                && stamp.equals(telegramConfigStamp())
+                && Store.telegramEligible(this);
+    }
+
+    /** Sleep in slices so a stop/config change is noticed promptly. */
+    boolean sleepTelegram(long ms, int gen) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + ms;
+        while (true) {
+            if (gen != telegramGen || !alive) return false;
+            long left = deadline - System.currentTimeMillis();
+            if (left <= 0) return true;
+            Thread.sleep(Math.min(250, left));
+        }
+    }
+
     @Override
     public void onDestroy() {
         alive = false;
+        telegramGen++;
+        TelegramClient.cancelActive();
+        if (instance == this) instance = null;
         RUNNING = false;
         // Do not clear board_on / telegram_listening here: explicit UI
         // toggles own those prefs, and START_STICKY/boot restart must be
@@ -110,7 +192,9 @@ public class PollService extends Service {
         Store.setTelegramStatus(this, "Stopped", "");
         if (worker != null) worker.interrupt();
         if (telegramWorker != null) telegramWorker.interrupt();
+        cancelTelegramCmds();
         try { queue.shutdownNow(); } catch (Throwable ignored) { }
+        try { telegramCmd.shutdownNow(); } catch (Throwable ignored) { }
         super.onDestroy();
     }
 
@@ -736,7 +820,7 @@ public class PollService extends Service {
         while (list.size() > 300) list.remove(0);
         StringBuilder sb = new StringBuilder();
         for (String s : list) { if (sb.length() > 0) sb.append(','); sb.append(s); }
-        Store.setSync(this, "board_seen", sb.toString());
+        Store.set(this, "board_seen", sb.toString());
     }
 
     boolean nonceSeen(String board, String nonce) {
@@ -755,7 +839,7 @@ public class PollService extends Service {
         while (list.size() > 400) list.remove(0);
         StringBuilder sb = new StringBuilder();
         for (String x : list) { if (sb.length() > 0) sb.append(','); sb.append(x); }
-        Store.setSync(this, "nonce_" + board, sb.toString());
+        Store.set(this, "nonce_" + board, sb.toString());
     }
 
     void note(String s) {
@@ -796,6 +880,7 @@ public class PollService extends Service {
     void telegramLoop() {
         int failures = 0;
         while (alive) {
+            int gen = telegramGen;
             try {
                 if (!Store.telegramListening(this)) {
                     Store.setTelegramStatus(this, "Stopped", "");
@@ -803,19 +888,25 @@ public class PollService extends Service {
                         stopSelf();
                         return;
                     }
-                    Thread.sleep(1000);
+                    sleepTelegram(1000, gen);
                     continue;
                 }
                 if (!Store.telegramEligible(this)) {
+                    // Listening is on but the config can never poll
+                    // (wrong platform, malformed bot token, or bad
+                    // chat id — e.g. left over from an older build).
+                    // Turn listening off instead of holding a
+                    // foreground service forever re-checking a config
+                    // that only a Save + explicit toggle can fix;
+                    // the Error status stays visible in Settings.
+                    Store.setTelegramListening(this, false);
                     Store.setTelegramStatus(this, "Error",
                             "Telegram config incomplete");
-                    if (!boardEnabled()
-                            && !"telegram".equals(Store.providerPlatform(this))) {
-                        Store.setTelegramListening(this, false);
+                    if (!boardEnabled()) {
                         stopSelf();
                         return;
                     }
-                    Thread.sleep(2000);
+                    sleepTelegram(1000, gen);
                     continue;
                 }
                 String stamp = telegramConfigStamp();
@@ -824,38 +915,57 @@ public class PollService extends Service {
                         Store.providerAllowedChatId(this));
                 long offset = Store.telegramOffset(this);
                 Store.setTelegramStatus(this, "Polling", "");
-                TelegramClient.Result r =
-                        TelegramClient.getUpdates(token, offset);
+                final int pollGen = gen;
+                TelegramClient.Result r = TelegramClient.getUpdates(
+                        token, offset,
+                        () -> telegramStill(pollGen, stamp));
                 if (!alive) return;
-                if (!stamp.equals(telegramConfigStamp())) {
+                if (gen != telegramGen || !stamp.equals(telegramConfigStamp())) {
+                    // Stopped or reconfigured mid-poll (the long poll
+                    // was disconnected): discard, never act on it.
                     failures = 0;
-                    continue; // config changed mid-poll: discard old result
+                    continue;
                 }
                 if (!r.ok()) {
+                    if (r.code == 401 || r.code == 403) {
+                        // Invalid/revoked bot token: retrying forever
+                        // only hammers Telegram. Stop until the user
+                        // fixes the token and toggles listening again.
+                        Store.setTelegramListening(this, false);
+                        Store.setTelegramStatus(this, "Error",
+                                TelegramLogic.redact(r.error, token));
+                        telegramGen++;
+                        if (!boardEnabled()) { stopSelf(); return; }
+                        sleepTelegram(1000, telegramGen);
+                        continue;
+                    }
                     failures++;
                     Store.setTelegramStatus(this, "Error",
                             TelegramLogic.redact(r.error, token));
-                    Thread.sleep(TelegramLogic.backoffMs(
-                            failures, Math.random()));
+                    if (!sleepTelegram(TelegramLogic.backoffMs(
+                            failures, Math.random()), gen))
+                        failures = 0;
                     continue;
                 }
                 failures = 0;
                 Store.setTelegramStatus(this, "Polling", "");
                 for (TelegramClient.Update up : r.updates) {
-                    if (!alive || !stamp.equals(telegramConfigStamp())) break;
-                    handleTelegramUpdate(token, allowed, up);
+                    if (!telegramStill(gen, stamp)) break;
+                    handleTelegramUpdate(token, allowed, up, gen, stamp);
                 }
             } catch (InterruptedException e) {
                 return;
             } catch (Throwable t) {
                 // Never crash the foreground service, and never surface a
                 // raw exception that could carry a token-bearing URL.
+                if (gen != telegramGen) { failures = 0; continue; }
                 failures++;
                 try {
                     Store.setTelegramStatus(this, "Error",
                             "Telegram polling error");
-                    Thread.sleep(TelegramLogic.backoffMs(
-                            failures, Math.random()));
+                    if (!sleepTelegram(TelegramLogic.backoffMs(
+                            failures, Math.random()), gen))
+                        failures = 0;
                 } catch (InterruptedException e) {
                     return;
                 } catch (Throwable ignored) { }
@@ -864,10 +974,15 @@ public class PollService extends Service {
     }
 
     void handleTelegramUpdate(String token, long allowed,
-                              TelegramClient.Update up) {
+                              TelegramClient.Update up, int gen,
+                              String stamp) {
         long offset = Store.telegramOffset(this);
         if (!TelegramLogic.shouldProcess(offset, up.updateId)) return;
         long next = TelegramLogic.nextOffset(offset, up.updateId);
+        // At-most-once: claim the update BEFORE acting on it. If the
+        // process dies mid-command, the restart must not execute the
+        // same command a second time; the user can always resend.
+        Store.saveTelegramHandled(this, up.updateId, next);
         boolean stopListening = false;
         try {
             if (!TelegramLogic.authorized(allowed, up.chatId,
@@ -877,24 +992,52 @@ public class PollService extends Service {
             }
             String text = up.text == null ? "" : up.text.trim();
             if (text.length() == 0) return;
-            if (!telegramRate.accept(text, System.currentTimeMillis()))
-                return; // rapid burst / duplicate: silently ignored
             TelegramLogic.Route route = TelegramLogic.route(text);
+            // /stop is exempt from the rate limiter: a stop sent
+            // within a second of the previous command (or repeated
+            // within the duplicate window) must never be silently
+            // dropped while that command keeps running.
+            if (route != TelegramLogic.Route.STOP
+                    && !telegramRate.accept(text,
+                            System.currentTimeMillis()))
+                return; // rapid burst / duplicate: silently ignored
             switch (route) {
                 case HELP:
-                    telegramReply(token, allowed, TelegramLogic.helpText());
+                    telegramReply(token, allowed, TelegramLogic.helpText(),
+                            gen, stamp);
                     break;
                 case STATUS:
-                    telegramReply(token, allowed, telegramStatusText());
+                    telegramReply(token, allowed, telegramStatusText(),
+                            gen, stamp);
                     break;
                 case SCREEN:
-                    telegramScreen(token, allowed);
+                    submitTelegramCmd(() -> {
+                        try { telegramScreen(token, allowed, gen, stamp); }
+                        catch (Throwable ignored) { }
+                    });
                     break;
-                case STOP:
-                    stopListening = telegramStop(token, allowed);
+                case STOP: {
+                    // Cancel every queued/running command at once, then stop.
+                    // Also disconnect every Telegram connection those
+                    // commands have in flight (sendMessage/sendPhoto),
+                    // not just the long poll: interrupting the command
+                    // thread alone does not abort a blocked socket
+                    // read, so a photo/reply could still land after
+                    // /stop. The stop reply below opens a fresh
+                    // connection under the new generation.
+                    cancelTelegramCmds();
+                    telegramGen++;
+                    TelegramClient.cancelActive();
+                    stopListening = telegramStop(token, allowed,
+                            telegramGen, stamp);
                     break;
+                }
                 case PLAIN:
-                    telegramPlain(token, allowed, text);
+                    submitTelegramCmd(() -> {
+                        try {
+                            telegramPlain(token, allowed, text, gen, stamp);
+                        } catch (Throwable ignored) { }
+                    });
                     break;
                 default:
                     break;
@@ -902,22 +1045,36 @@ public class PollService extends Service {
         } catch (Throwable t) {
             try {
                 telegramReply(token, allowed,
-                        "⚠️ حصلت مشكلة في تنفيذ الأمر — جرّب تاني.");
+                        "⚠️ حصلت مشكلة في تنفيذ الأمر — جرّب تاني.",
+                        gen, stamp);
             } catch (Throwable ignored) { }
         } finally {
-            // Dedupe across restarts: persist immediately after handling.
-            Store.saveTelegramHandled(this, up.updateId, next);
             if (stopListening) {
                 Store.setTelegramListening(this, false);
                 Store.setTelegramStatus(this, "Stopped", "");
+                telegramGen++; // abandon the rest of this batch at once
                 if (!boardEnabled()) stopSelf();
             }
         }
     }
 
-    boolean telegramReply(String token, long chatId, String text) {
-        TelegramClient.Result r =
-                TelegramClient.sendMessage(token, chatId, text);
+    boolean telegramReply(String token, long chatId, String text,
+                          int gen, String stamp) {
+        // Listening stopped / config changed while working: stay silent.
+        if (!telegramStill(gen, stamp)) return false;
+        TelegramClient.Result r = TelegramClient.sendMessage(
+                token, chatId, text, () -> telegramStill(gen, stamp));
+        if (!r.ok() && (r.code == 429 || r.code >= 500 || r.code < 0)
+                && telegramStill(gen, stamp)) {
+            try { sleepTelegram(1500, gen); }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+            if (telegramStill(gen, stamp))
+                r = TelegramClient.sendMessage(token, chatId, text,
+                        () -> telegramStill(gen, stamp));
+        }
         if (!r.ok()) {
             Store.setTelegramStatus(this, "Error",
                     TelegramLogic.redact(r.error, token));
@@ -957,14 +1114,18 @@ public class PollService extends Service {
             org.json.JSONObject visual = o.optJSONObject("visual");
             org.json.JSONObject screen = o.optJSONObject("screen");
             String vState = visual == null ? "idle"
-                    : visual.optString("state", "idle");
+                    : MainActivity.visualStr(visual, "state");
+            if (vState.length() == 0) vState = "idle";
             String vMode = visual == null ? ""
-                    : visual.optString("mode", "");
+                    : MainActivity.visualStr(visual, "mode");
             int vStep = visual == null ? 0 : visual.optInt("step", 0);
             int vMax = visual == null ? 0 : visual.optInt("max_steps", 0);
             boolean screenOn = screen != null && screen.optBoolean("on", false);
-            return "🟢 الكمبيوتر متصل — " + o.optString("host", "PC")
-                    + "\nBridge Control v" + o.optString("version", "?")
+            String host = MainActivity.visualStr(o, "host");
+            String version = MainActivity.visualStr(o, "version");
+            return "🟢 الكمبيوتر متصل — " + (host.length() == 0 ? "PC" : host)
+                    + "\nBridge Control v"
+                    + (version.length() == 0 ? "?" : version)
                     + " · شغلانات شغالة: " + o.optInt("running", 0)
                     + "\nالتحكم البصري: " + vState
                     + (vMode.length() == 0 ? "" : " (" + vMode + ")")
@@ -976,73 +1137,79 @@ public class PollService extends Service {
         }
     }
 
-    void telegramScreen(String token, long allowed) {
+    void telegramScreen(String token, long allowed, int gen, String stamp) {
         StringBuilder why = new StringBuilder();
         if (!pcReady(why)) {
-            telegramReply(token, allowed, "⚠️ " + why);
+            telegramReply(token, allowed, "⚠️ " + why, gen, stamp);
             return;
         }
         String base = Store.base(this);
         Api.Bin shot = Api.getBytesR(base, "/api/screen",
                 Store.token(this), Store.device(this));
         if (shot.code == 200 && shot.data != null && shot.data.length > 0) {
-            sendTelegramPhoto(token, allowed, shot.data);
+            sendTelegramPhoto(token, allowed, shot.data, gen, stamp);
             return;
         }
         if (shot.code < 0) {
             telegramReply(token, allowed,
-                    "🔴 الكمبيوتر مش بيرد — ما عرفتش أجيب لقطة الشاشة.");
+                    "🔴 الكمبيوتر مش بيرد — ما عرفتش أجيب لقطة الشاشة.", gen, stamp);
             return;
         }
         // Locked: ask on the PC page and wait for the person there.
+        // Recheck the generation immediately before the POST: a /stop
+        // that landed while fetching the shot must not ask the PC.
+        if (!telegramStill(gen, stamp)) return;
         Api.R ask = Api.post(base, "/api/screen/ask", Store.token(this),
                 Store.device(this), "{}", "telegram");
         if (!ask.ok()) {
             telegramReply(token, allowed,
                     "⚠️ الشاشة مقفولة وطلب الموافقة ما وصلش للكمبيوتر (HTTP "
-                    + ask.code + ").");
+                    + ask.code + ").", gen, stamp);
             return;
         }
         telegramReply(token, allowed,
                 "🖥️ الشاشة مقفولة — طلبت موافقة من صفحة الكمبيوتر. "
-                + "وافق هناك وهبعتلك لقطة واحدة هنا.");
+                + "وافق هناك وهبعتلك لقطة واحدة هنا.", gen, stamp);
         long until = System.currentTimeMillis() + 120000;
-        while (alive && System.currentTimeMillis() < until
-                && Store.telegramEligible(this)) {
-            try { Thread.sleep(3000); }
+        while (System.currentTimeMillis() < until
+                && telegramStill(gen, stamp)) {
+            try { if (!sleepTelegram(3000, gen)) return; }
             catch (InterruptedException e) { return; }
             shot = Api.getBytesR(base, "/api/screen",
                     Store.token(this), Store.device(this));
             if (shot.code == 200 && shot.data != null
                     && shot.data.length > 0) {
-                sendTelegramPhoto(token, allowed, shot.data);
+                sendTelegramPhoto(token, allowed, shot.data, gen, stamp);
                 return;
             }
             if (shot.code < 0) break;
         }
         telegramReply(token, allowed,
                 "⌛ ما جتش موافقة شاشة من الكمبيوتر في دقيقتين — "
-                + "ابعت /screen تاني لما تكون جاهز توافق هناك.");
+                + "ابعت /screen تاني لما تكون جاهز توافق هناك.", gen, stamp);
     }
 
-    void sendTelegramPhoto(String token, long allowed, byte[] jpeg) {
+    void sendTelegramPhoto(String token, long allowed, byte[] jpeg,
+                           int gen, String stamp) {
+        if (!telegramStill(gen, stamp)) return;
         TelegramClient.Result r = TelegramClient.sendPhoto(token, allowed,
-                jpeg, "Bridge Control — لقطة شاشة واحدة");
+                jpeg, "Bridge Control — لقطة شاشة واحدة",
+                () -> telegramStill(gen, stamp));
         if (!r.ok()) {
             Store.setTelegramStatus(this, "Error",
                     TelegramLogic.redact(r.error, token));
             telegramReply(token, allowed,
                     "⚠️ جبت اللقطة بس إرسالها لتيليجرام فشل: "
-                    + TelegramLogic.redact(r.error, token));
+                    + TelegramLogic.redact(r.error, token), gen, stamp);
         }
     }
 
     /** Returns true when Telegram listening should stop after replying. */
-    boolean telegramStop(String token, long allowed) {
+    boolean telegramStop(String token, long allowed, int gen, String stamp) {
         StringBuilder why = new StringBuilder();
         if (!pcReady(why)) {
             telegramReply(token, allowed, "⚠️ " + why
-                    + "\nهقفل استقبال تيليجرام على الموبايل.");
+                    + "\nهقفل استقبال تيليجرام على الموبايل.", gen, stamp);
             return true;
         }
         String base = Store.base(this);
@@ -1054,13 +1221,13 @@ public class PollService extends Service {
             telegramReply(token, allowed,
                     "⏹ إيقاف فوري تم على الكمبيوتر، والتحكم البصري اتنهى. "
                     + "استقبال تيليجرام هيقفل دلوقتي؛ شغّله من التطبيق "
-                    + "لما تحب.");
+                    + "لما تحب.", gen, stamp);
         } else {
             telegramReply(token, allowed,
                     "⚠️ طلب الإيقاف الفوري ما اتنفذش على الكمبيوتر (HTTP "
                     + stop.code + ")"
                     + (visual.ok() ? "، بس التحكم البصري اتوقف." : ".")
-                    + " استقبال تيليجرام هيقفل على الموبايل.");
+                    + " استقبال تيليجرام هيقفل على الموبايل.", gen, stamp);
         }
         return true;
     }
@@ -1070,14 +1237,18 @@ public class PollService extends Service {
      * approval pipeline used by the phone and Board. No raw shell path
      * exists here: dangerous requests wait for the PC approval card.
      */
-    void telegramPlain(String token, long allowed, String text) {
+    void telegramPlain(String token, long allowed, String text,
+                       int gen, String stamp) {
         StringBuilder why = new StringBuilder();
         if (!pcReady(why)) {
-            telegramReply(token, allowed, "⚠️ " + why);
+            telegramReply(token, allowed, "⚠️ " + why, gen, stamp);
             return;
         }
+        if (!telegramStill(gen, stamp)) return;
         String base = Store.base(this);
         Store.addLog(this, "من تيليجرام: " + text);
+        // Recheck the generation immediately before the POST.
+        if (!telegramStill(gen, stamp)) return;
         Api.R r = Api.post(base, "/api/exec", Store.token(this),
                 Store.device(this),
                 "{\"cmd\":\"" + MainActivity.esc(text)
@@ -1088,12 +1259,13 @@ public class PollService extends Service {
             String req = Api.s(r.body, "request");
             telegramReply(token, allowed,
                     "🛑 الطلب ده محتاج موافقة صاحب الكمبيوتر من صفحته:\n"
-                    + text + "\nهوافق هناك وهكمل لوحدي.");
+                    + text + "\nهوافق هناك وهكمل لوحدي.", gen, stamp);
             boolean decided = false;
-            while (alive && System.currentTimeMillis() < approvalUntil
-                    && Store.telegramEligible(this)) {
-                try { Thread.sleep(3000); }
+            while (System.currentTimeMillis() < approvalUntil
+                    && telegramStill(gen, stamp)) {
+                try { if (!sleepTelegram(3000, gen)) return; }
                 catch (InterruptedException e) { return; }
+                if (!telegramStill(gen, stamp)) return;
                 r = Api.post(base, "/api/exec", Store.token(this),
                         Store.device(this),
                         "{\"cmd\":\"" + MainActivity.esc(text)
@@ -1107,7 +1279,7 @@ public class PollService extends Service {
             if (!decided) {
                 telegramReply(token, allowed,
                         "⌛ الموافقة ما جتش من الكمبيوتر في ٣ دقايق — "
-                        + "ابعت الطلب تاني لو لسه عايزه.");
+                        + "ابعت الطلب تاني لو لسه عايزه.", gen, stamp);
                 return;
             }
         }
@@ -1115,14 +1287,14 @@ public class PollService extends Service {
             String err = Api.s(r.body, "error");
             if (r.code == 403 && Api.truthy(r.body, "refused"))
                 telegramReply(token, allowed,
-                        "⛔ صاحب الكمبيوتر رفض الطلب:\n" + text);
+                        "⛔ صاحب الكمبيوتر رفض الطلب:\n" + text, gen, stamp);
             else if (r.code == 401)
                 telegramReply(token, allowed,
-                        "⚠️ الكمبيوتر مش قبل مفتاح الموبايل — اربط من جديد.");
+                        "⚠️ الكمبيوتر مش قبل مفتاح الموبايل — اربط من جديد.", gen, stamp);
             else
                 telegramReply(token, allowed,
                         "⚠️ الطلب ما اتنفذش (HTTP " + r.code + ")"
-                        + (err.length() == 0 ? "" : ": " + err));
+                        + (err.length() == 0 ? "" : ": " + err), gen, stamp);
             return;
         }
         if (Api.truthy(r.body, "chat")) {
@@ -1130,20 +1302,21 @@ public class PollService extends Service {
             telegramReply(token, allowed,
                     (noteText.length() == 0
                             ? "وصلت رسالتك للكمبيوتر." : noteText)
-                    + "\nابعت /help للأوامر، أو اكتب طلب تنفيذ واضح.");
+                    + "\nابعت /help للأوامر، أو اكتب طلب تنفيذ واضح.", gen, stamp);
             return;
         }
         String id = Api.s(r.body, "id");
         if (id.length() == 0) {
             telegramReply(token, allowed,
-                    "⚠️ الكمبيوتر قبل الطلب بس ما بدأش شغلانة.");
+                    "⚠️ الكمبيوتر قبل الطلب بس ما بدأش شغلانة.", gen, stamp);
             return;
         }
         String out = "", status = "running", exit = "";
         int errors = 0;
         long until = System.currentTimeMillis() + 5 * 60 * 1000;
-        while (alive && System.currentTimeMillis() < until) {
-            try { Thread.sleep(800); }
+        while (System.currentTimeMillis() < until
+                && telegramStill(gen, stamp)) {
+            try { if (!sleepTelegram(800, gen)) return; }
             catch (InterruptedException e) { status = "lost"; break; }
             Api.R j = Api.get(base, "/api/job/" + id,
                     Store.token(this), Store.device(this));
@@ -1172,7 +1345,7 @@ public class PollService extends Service {
                 : ("0".equals(exit) ? "✅ تم" : "⚠️ خلص")
                         + " (#" + id + ", exit "
                         + (exit.length() == 0 ? "?" : exit) + ")";
-        telegramReply(token, allowed, head + "\n" + text + "\n\n" + shown);
+        telegramReply(token, allowed, head + "\n" + text + "\n\n" + shown, gen, stamp);
     }
 
     static String clock() {

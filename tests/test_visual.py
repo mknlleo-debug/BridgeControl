@@ -37,7 +37,7 @@ class VisualTests(unittest.TestCase):
         self.old_now_iso = bridge.now_iso
         self.old_save_state = bridge.save_state
         bridge.audit = lambda line: None
-        bridge.screen_close = lambda why="stopped": bridge.SCREEN.update(
+        bridge.screen_close = lambda why="stopped", **kw: bridge.SCREEN.update(
             {"on": False, "control": False, "by": "", "by_id": ""})
         bridge.SCREEN.update({"on": False, "control": False, "by": "",
                               "by_id": "", "size": [1920, 1080],
@@ -181,7 +181,7 @@ class VisualTests(unittest.TestCase):
         self.assertEqual(phone.replies[-1][0], 409)
         phone.handle_visual_action(self.phone, {
             "session": session, "step": 1,
-            "action": {"type": "type", "text": "secret text"}})
+            "action": {"type": "type", "text": "hello world"}})
         code, body = phone.replies[-1]
         self.assertEqual(code, 200)
         self.assertTrue(body["executed"])
@@ -248,7 +248,7 @@ class VisualTests(unittest.TestCase):
                 "pending": None,
             })
         seen = []
-        bridge.visual_stop = lambda why, state="stopped", result="", error="": seen.append(
+        bridge.visual_stop = lambda why, state="stopped", result="", error="", **kw: seen.append(
             (why, state, bridge.VISUAL_LOCK.locked()))
         bridge.screen_tick()
         self.assertEqual(seen, [("approval timed out", "error", False)])
@@ -292,3 +292,14 @@ class VisualTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+class Fix1751Test(unittest.TestCase):
+    def test_scroll_notches_x120(self):
+        a=bridge.validate_visual_action({"type":"scroll","x":500,"y":500,"amount":-5})
+        self.assertEqual(a["amount"],-600)
+    def test_hotkey_order_and_win_blocked(self):
+        for keys in (["win","r"],["r","win"],["meta","x"]):
+            with self.assertRaises(ValueError):
+                bridge.validate_visual_action({"type":"hotkey","keys":keys})
+        self.assertTrue(bridge.visual_action_needs_confirmation(
+            bridge.validate_visual_action({"type":"hotkey","keys":["f4","alt"]}))[0])

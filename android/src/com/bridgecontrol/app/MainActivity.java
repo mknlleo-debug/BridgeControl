@@ -50,6 +50,8 @@ public class MainActivity extends Activity {
 
     // ---- chat ----
     LinearLayout msgs, chatPanel, agentsRow;
+    final java.util.Map<LinearLayout, TextView> bubbleMeta =
+            new java.util.WeakHashMap<>();
     ScrollView msgsScroll;
     TextView status, statusDot, whoName;
     FrameLayout rootView;
@@ -81,6 +83,12 @@ public class MainActivity extends Activity {
     Switch telegramSwitch;
     TextView telegramStatus;
     boolean telegramTickerStarted = false;
+    boolean suppressTelegramSwitch = false;
+    // Unsaved non-secret provider typing, kept across platform
+    // switches (null = nothing typed, load the stored value).
+    // Secrets are deliberately NOT kept this way.
+    String pendingBotName, pendingBaseUrl, pendingModel, pendingChatId;
+    String pendingBasePlatform;
     boolean platformUiReady = false;
     ImageView screenView;
     TextView screenNote;
@@ -91,6 +99,15 @@ public class MainActivity extends Activity {
     EditText visualTask;
     TextView visualStatus, visualLog, visualGuideBtn, visualDriveBtn;
     TextView visualStartBtn, visualStopBtn, visualNextBtn, visualVoiceBtn;
+    TextView voiceLangBtn, voiceTtsBtn;
+    android.speech.SpeechRecognizer voiceRecognizer;
+    android.speech.tts.TextToSpeech voiceTts;
+    volatile boolean voiceTtsReady = false;
+    volatile String pendingTtsText;
+    volatile boolean voiceListening = false;
+    volatile boolean voicePttHeld = false;
+    volatile boolean voicePttQueued = false;
+    volatile String visualSource = "typed";
     ImageView visualShot;
     volatile int visualGen = 0;
     volatile boolean visualRunning = false;
@@ -114,6 +131,22 @@ public class MainActivity extends Activity {
             new java.util.concurrent.atomic.AtomicBoolean(false);
     final java.util.concurrent.atomic.AtomicBoolean usbAsking =
             new java.util.concurrent.atomic.AtomicBoolean(false);
+    final java.util.concurrent.atomic.AtomicBoolean providerSyncing =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    // Duplicate-send guard: the same text re-sent within a few
+    // seconds (double tap, recognizer repeating itself) runs once.
+    volatile String lastSentText = "";
+    volatile long lastSentAt = 0;
+
+    synchronized boolean duplicateSend(String text) {
+        long now = System.currentTimeMillis();
+        String t = text == null ? "" : text.trim();
+        if (t.length() > 0 && t.equals(lastSentText)
+                && now - lastSentAt < 3000) return true;
+        lastSentText = t;
+        lastSentAt = now;
+        return false;
+    }
     final java.util.concurrent.ExecutorService talkQueue =
             Executors.newSingleThreadExecutor();
     final java.util.concurrent.ExecutorService inputQueue =
@@ -175,6 +208,39 @@ public class MainActivity extends Activity {
         refresh();
     }
 
+    /**
+     * Background = microphone closed. A voice-note recording is
+     * discarded (never sent half-finished, never left running), the
+     * push-to-talk recognizer is cancelled and destroyed so no
+     * transcript can arrive and start a session from the background,
+     * and spoken replies stop.
+     */
+    @Override
+    protected void onPause() {
+        super.onPause();
+        if (voiceRec != null) {
+            releaseRecorder(true);
+            if (runBtn != null) {
+                runBtn.setText(cmdBox != null
+                        && cmdBox.getText().toString().trim().length() > 0
+                        ? "➤" : "🎙");
+                runBtn.setBackground(round(ACCENT, 25, 0));
+            }
+            say("التسجيل اتلغى عشان التطبيق راح في الخلفية");
+        }
+        voiceListening = false;
+        voicePttHeld = false;
+        voicePttQueued = false;
+        if (voiceRecognizer != null) {
+            try { voiceRecognizer.cancel(); } catch (Throwable ignored) { }
+            try { voiceRecognizer.destroy(); } catch (Throwable ignored) { }
+            voiceRecognizer = null;
+            renderVisualButtons();
+        }
+        try { if (voiceTts != null) voiceTts.stop(); }
+        catch (Throwable ignored) { }
+    }
+
     @Override
     protected void onDestroy() {
         destroyed = true;
@@ -196,6 +262,12 @@ public class MainActivity extends Activity {
             if (vBase.length() > 0) new Thread(() -> postVisualStop(vBase, vToken, vDevice, vSession)).start();
         }
         try { if (screenRec.isRunning()) screenRec.stop(); } catch (Throwable ignored) { }
+        voiceListening = false;
+        voicePttHeld = false;
+        voicePttQueued = false;
+        try { if (voiceRecognizer != null) voiceRecognizer.destroy(); } catch (Throwable ignored) { }
+        voiceRecognizer = null;
+        try { if (voiceTts != null) { voiceTts.stop(); voiceTts.shutdown(); } } catch (Throwable ignored) { }
         releasePlayer();
         releaseRecorder(false);
         talkQueue.shutdownNow();
@@ -371,6 +443,7 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         p.addView(agentsRow);
 
+        p.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
         msgsScroll = new ScrollView(this);
         msgsScroll.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -388,11 +461,6 @@ public class MainActivity extends Activity {
         TextView plus = icon("📎", 17, TXT, CARD2);
         plus.setOnClickListener(v -> attachMenu());
         bar.addView(plus);
-        TextView mic = icon("🎙", 16, TXT, CARD2);
-        mic.setOnClickListener(v -> toggleVoice(mic));
-        LinearLayout.LayoutParams mlp2 = new LinearLayout.LayoutParams(dp(44), dp(44));
-        mlp2.leftMargin = dp(6);
-        bar.addView(mic, mlp2);
         cmdBox = new EditText(this);
         cmdBox.setHint("اكتب كلامك أو أمر…");
         cmdBox.setTextSize(16f);
@@ -405,20 +473,65 @@ public class MainActivity extends Activity {
                 | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         cmdBox.setPadding(dp(16), dp(12), dp(16), dp(12));
+        cmdBox.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+        cmdBox.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG_RTL);
+        cmdBox.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         cmdBox.setBackground(round(CARD2, 23, LINE));
         LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         flp.setMargins(dp(8), 0, dp(8), 0);
         bar.addView(cmdBox, flp);
         runBtn = new Button(this);
-        runBtn.setText("➤");
+        // WhatsApp-style: empty input = hold-to-record voice note,
+        // typed text = send arrow.
+        runBtn.setText("🎙");
         runBtn.setTextSize(16);
         runBtn.setAllCaps(false);
         runBtn.setTextColor(ONA);
         runBtn.setBackground(round(ACCENT, 25, 0));
         runBtn.setLayoutParams(new LinearLayout.LayoutParams(dp(52), dp(52)));
         press(runBtn);
-        runBtn.setOnClickListener(v -> sendCommand());
+        runBtn.setOnClickListener(v -> {
+            if (cmdBox.getText().toString().trim().length() > 0) sendCommand();
+        });
+        runBtn.setOnTouchListener((v, ev) -> {
+            if (cmdBox.getText().toString().trim().length() > 0) return false;
+            if (ev.getAction() == MotionEvent.ACTION_DOWN) {
+                toggleVoice(runBtn); // start recording
+                if (voiceRec != null) { // red only when really recording
+                    runBtn.setText("🔴");
+                    runBtn.setBackground(round(BAD, 25, 0));
+                }
+                return true;
+            }
+            if (ev.getAction() == MotionEvent.ACTION_UP) {
+                boolean slideCancel = Math.abs(ev.getX() - v.getWidth() / 2f) > dp(90)
+                        || Math.abs(ev.getY() - v.getHeight() / 2f) > dp(90);
+                if (voiceRec != null && slideCancel) {
+                    releaseRecorder(true); // discard, do not send
+                    say("اتلغى التسجيل");
+                } else if (voiceRec != null) {
+                    toggleVoice(runBtn); // stop + send
+                }
+                runBtn.setText("🎙");
+                runBtn.setBackground(round(ACCENT, 25, 0));
+                return true;
+            }
+            if (ev.getAction() == MotionEvent.ACTION_CANCEL) {
+                if (voiceRec != null) releaseRecorder(true); // discard
+                runBtn.setText("🎙");
+                runBtn.setBackground(round(ACCENT, 25, 0));
+                return true;
+            }
+            return true;
+        });
+        cmdBox.addTextChangedListener(new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) { }
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+                runBtn.setText(s.toString().trim().length() > 0 ? "➤" : "🎙");
+            }
+            public void afterTextChanged(android.text.Editable s) { }
+        });
         bar.addView(runBtn);
         p.addView(bar);
         return p;
@@ -443,11 +556,21 @@ public class MainActivity extends Activity {
                 // phone (the phone calls the selected provider itself).
                 Api.R st = Api.get(base, "/api/status", Store.token(this),
                         Store.device(this));
-                if (st.ok() && st.body != null
-                        && (st.body.contains("\"gemini_relay\"")
-                            || st.body.contains("\"provider_relay\"")
-                            || st.body.contains("\"ai_relay\""))
-                        && st.body.contains("\"on\": true")) {
+                boolean relayOn=false;
+                try{org.json.JSONObject so=new org.json.JSONObject(st.body==null?"{}":st.body);
+                  for(String k:new String[]{"gemini_relay","provider_relay","ai_relay"}){
+                    org.json.JSONObject ro2=so.optJSONObject(k);
+                    if(ro2!=null&&ro2.optBoolean("on",false)){relayOn=true;break;}}}catch(Exception ignored){}
+                String plat = Store.providerPlatform(this);
+                if (st.ok() && relayOn
+                        && ("offline".equals(plat) || "telegram".equals(plat))) {
+                    if (!"2".equals(Store.get(this, "pc_gemini_relay", "0"))) {
+                        Store.set(this, "pc_gemini_relay", "2");
+                        runOnUiThread(() -> sysLine(
+                                "الكمبيوتر طلب الوكيل الذكي، بس المنصة "
+                                + plat + " — مش هفعّله تلقائيًا", false));
+                    }
+                } else if (st.ok() && relayOn) {
                     if (!"1".equals(Store.get(this, "pc_gemini_relay", "0"))) {
                         Store.set(this, "pc_gemini_relay", "1");
                         runOnUiThread(() -> {
@@ -488,6 +611,10 @@ public class MainActivity extends Activity {
         String c = cmdBox.getText().toString().trim();
         if (c.length() == 0) return;
         cmdBox.setText("");
+        if (duplicateSend(c)) {
+            sysLine("نفس الكلام اتبعت من ثواني — ما اتكررش", false);
+            return;
+        }
         if (isTalk(c)) { sendTalk(c); return; }
         run(c, null);
     }
@@ -540,15 +667,17 @@ public class MainActivity extends Activity {
                 targetAgents.add(agent);
             }
         }
-        addBubble(text, true, false);
-        saveChat(text, true, false);
+        final LinearLayout myRow = addBubble(text, true, false);
+        saveChat(text, true, false, "أنا");
         if (wantGemini && !geminiDirect) {
             addBubble(Provider.unavailableReason(this), false, false,
                     Provider.displayName(this));
         }
-        if (geminiDirect) askProviderPhone(text);
+        if (geminiDirect) askProviderPhone(text, myRow);
         if (targets.isEmpty()) {
+            if (wantGemini && !geminiDirect) markBubble(myRow, "failed");
             if (wantGemini) return;
+            markBubble(myRow, "failed");
             addBubble("عشان أقدر أرد عليك، ظبّط اللوحة الأول: الإعدادات > أوامر من اللوحات — "
                     + "اكتب اسمك، واسم الطرف التاني ورقمه، والعنوان، والمفتاح اللي وصلك.", false, false);
             return;
@@ -556,15 +685,17 @@ public class MainActivity extends Activity {
         final TextView state = sysLine("بيتبعت…", true);
         final String owner = ownerName(this);
         try {
-            talkQueue.execute(() -> talkOnBoards(text, targets, targetAgents, missing, state, owner));
+            talkQueue.execute(() -> talkOnBoards(text, targets, targetAgents, missing, state, owner, myRow));
         } catch (Exception e) {
             state.setText("ما اتبعتش — جرّب تاني");
+            markBubble(myRow, "failed");
         }
     }
 
     void talkOnBoards(String text, java.util.List<Boards.B> targets,
                       java.util.List<String> targetAgents,
-                      java.util.List<String> missing, TextView state, String owner) {
+                      java.util.List<String> missing, TextView state, String owner,
+                      LinearLayout myRow) {
         {
             int n = targets.size();
             String[] after = new String[n];
@@ -614,8 +745,10 @@ public class MainActivity extends Activity {
             if (sentCount == 0) {
                 final String f = String.join("، ", failed);
                 runOnUiThread(() -> state.setText("ما اتبعتش — " + f));
+                markBubble(myRow, "failed");
                 return;
             }
+            markBubble(myRow, "delivered");
             Store.addLog(this, "شات اتبعت لـ" + sentCount + " وكيل: " + text);
             final String waitNote = failed.isEmpty() ? ""
                     : " (ما وصلش: " + String.join("، ", failed) + ")";
@@ -659,9 +792,10 @@ public class MainActivity extends Activity {
                                 || from.equalsIgnoreCase(targetAgents.get(i))
                                 || from.equalsIgnoreCase(b.name))
                                 ? AGENT_NAMES[indexOf(targetAgents.get(i))] : from;
+                        markBubble(myRow, "read");
                         runOnUiThread(() -> {
                             addBubble(reply, false, false, who);
-                            saveChat(reply, false, false);
+                            saveChat(reply, false, false, who);
                         });
                         replied[i] = true;
                         int at = rest.indexOf(hit);
@@ -699,7 +833,7 @@ public class MainActivity extends Activity {
      * from Settings > Platform & Keys, via Provider. No board, no PC,
      * and the key is never put in a URL, a message, or a log.
      */
-    void askProviderPhone(final String text) {
+    void askProviderPhone(final String text, final LinearLayout myRow) {
         final String who = Provider.displayName(this);
         final TextView state = sysLine(who + " بيرد من الموبايل…", true);
         new Thread(() -> {
@@ -715,13 +849,16 @@ public class MainActivity extends Activity {
             final String er = error;
             runOnUiThread(() -> {
                 if (r != null && r.length() > 0) {
+                    markBubble(myRow, "read");
                     addBubble(r, false, false, who);
-                    saveChat(r, false, false);
+                    saveChat(r, false, false, who);
                     state.setText(who + " رد ✓");
                 } else {
-                    addBubble(er == null || er.length() == 0
-                                    ? who + " ما ردش — جرّب تاني" : er,
-                            false, false, who);
+                    markBubble(myRow, "failed");
+                    String shownErr = er == null || er.length() == 0
+                            ? who + " ما ردش — جرّب تاني" : er;
+                    addBubble(shownErr, false, false, who);
+                    saveChat(shownErr, false, false, who);
                     state.setText(who + " ما ردش");
                 }
             });
@@ -735,6 +872,11 @@ public class MainActivity extends Activity {
 
     /** The same bubble, labelled with whoever actually said it. */
     LinearLayout bubble(String text, boolean mine, boolean mono, String who) {
+        return bubble(text, mine, mono, who, stamp());
+    }
+
+    LinearLayout bubble(String text, boolean mine, boolean mono, String who,
+                        String time) {
         LinearLayout rowWrap = new LinearLayout(this);
         rowWrap.setOrientation(LinearLayout.HORIZONTAL);
         rowWrap.setGravity(mine ? Gravity.END : Gravity.START);
@@ -754,10 +896,17 @@ public class MainActivity extends Activity {
         }
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
+        box.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
         GradientDrawable g = round(mine ? OUTBG : INBG, 18, mine ? 0 : LINE);
+        // WhatsApp tail: one sharp bottom corner on the sender side
+        float r = dp(18);
+        g.setCornerRadii(mine
+                ? new float[]{r, r, r, r, dp(4), dp(4), r, r}
+                : new float[]{r, r, r, r, r, r, dp(4), dp(4)});
         box.setBackground(g);
         box.setPadding(dp(13), dp(9), dp(13), dp(7));
         TextView body = t(text, 16.5f, mine ? ONOUT : TXT);
+        body.setTextDirection(View.TEXT_DIRECTION_FIRST_STRONG_RTL);
         body.setMaxWidth((int) (getResources().getDisplayMetrics().widthPixels * 0.78f));
         body.setLineSpacing(0, 1.15f);
         if (mono) {
@@ -769,10 +918,13 @@ public class MainActivity extends Activity {
         }
         body.setTextIsSelectable(true);
         box.addView(body);
-        TextView meta = t(stamp(), 11, mine ? ONOUT : DIM);
+        String when = time != null && time.matches("[0-9]{1,2}:[0-9]{2}")
+                ? time : stamp();
+        TextView meta = t(when + (mine ? "  🕐" : ""), 11, mine ? ONOUT : DIM);
         meta.setGravity(Gravity.END);
         meta.setPadding(0, dp(4), 0, 0);
         box.addView(meta);
+        bubbleMeta.put(rowWrap, meta);
         LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         blp.leftMargin = dp(2);
@@ -822,6 +974,36 @@ public class MainActivity extends Activity {
 
     TextView bodyOf(LinearLayout row) { return (TextView) row.getTag(); }
 
+    /** WhatsApp ticks: 🕐 sending, ✓ sent, ✓✓ delivered, blue ✓✓ read, ⚠ failed. */
+    void markBubble(LinearLayout row, String status) {
+        if (row == null) return;
+        runOnUiThread(() -> {
+            TextView meta = bubbleMeta.get(row);
+            if (meta == null) return;
+            // Meta is "sender · time  🕐": keep everything except the
+            // trailing status symbol (split(" ")[0] ate the time).
+            String cur = meta.getText().toString();
+            String time = cur.replaceFirst(
+                    "\\s+(🕐|✓✓|✓|⚠)\\s*$", "");
+            int rank = "read".equals(status) ? 4
+                    : "delivered".equals(status) ? 3
+                    : "sent".equals(status) ? 2
+                    : "failed".equals(status) ? 1 : 0;
+            int curRank = cur.trim().endsWith("✓✓") ? 3
+                    : cur.trim().endsWith("✓") ? 2
+                    : cur.trim().endsWith("⚠") ? 1 : 0;
+            if (rank < curRank) return;  // never downgrade ticks
+            if ("read".equals(status)) {
+                meta.setText(time + "  ✓✓");
+                meta.setTextColor(Color.luminance(OUTBG) > 0.5f
+                        ? Color.parseColor("#027EB5")
+                        : Color.parseColor("#53BDEB"));
+            } else if ("delivered".equals(status)) meta.setText(time + "  ✓✓");
+            else if ("sent".equals(status)) meta.setText(time + "  ✓");
+            else if ("failed".equals(status)) meta.setText(time + "  ⚠");
+        });
+    }
+
     TextView sysLine(String text, boolean good) {
         TextView v = t(text, 12f, good ? OK : DIM);
         v.setGravity(Gravity.CENTER);
@@ -838,6 +1020,8 @@ public class MainActivity extends Activity {
 
     void loadChat() {
         msgs.removeAllViews();
+        sysLine(new java.text.SimpleDateFormat("EEEE d MMMM",
+                new java.util.Locale("ar", "EG")).format(new java.util.Date()), true);
         String raw = Store.get(this, "chat", "");
         if (raw.length() == 0) {
             sysLine("لسه مفيش كلام. اكتب أمر تحت وأنا بنفذه على الكمبيوتر.", true);
@@ -847,16 +1031,21 @@ public class MainActivity extends Activity {
         boolean purged = false;
         for (String line : raw.split("\n")) {
             if (line.length() == 0) continue;
-            String[] f = line.split("\t", 4);
+            // Current: mine, mono, time, sender, body. Older lines
+            // have no sender field (mine, mono, time, body).
+            String[] f = line.split("\t", 5);
             if (f.length < 4) continue;
             boolean mine = "1".equals(f[0]);
             boolean mono = "1".equals(f[1]);
-            String body = unescapeChat(f[3]);
+            String when = f[2];
+            String sender = f.length >= 5 ? unescapeChat(f[3])
+                    : (mine ? "أنا" : "الطرف التاني");
+            String body = unescapeChat(f.length >= 5 ? f[4] : f[3]);
             // Old saved worker warnings are dropped for good, not redrawn.
             if (!mine && isStaleWorkerWarning(body)) { purged = true; continue; }
             if (kept.length() > 0) kept.append('\n');
             kept.append(line);
-            LinearLayout row = bubble(body, mine, mono);
+            LinearLayout row = bubble(body, mine, mono, sender, when);
             msgs.addView(row);
         }
         if (purged) Store.setSync(this, "chat", kept.toString());
@@ -889,11 +1078,22 @@ public class MainActivity extends Activity {
     }
 
     synchronized void saveChat(String text, boolean mine, boolean mono) {
+        saveChat(text, mine, mono, mine ? "أنا" : "الطرف التاني");
+    }
+
+    /** History keeps who said it and when, so a reload shows both. */
+    synchronized void saveChat(String text, boolean mine, boolean mono,
+                               String who) {
         if (text == null) return;
         if (!mine && isStaleWorkerWarning(text)) return;
+        String sender = who == null || who.trim().length() == 0
+                ? (mine ? "أنا" : "الطرف التاني") : who.trim();
+        if (sender.length() > 40) sender = sender.substring(0, 40);
         String one = escapeChat(text);
         String old = Store.get(this, "chat", "");
-        String line = (mine ? "1" : "0") + "\t" + (mono ? "1" : "0") + "\t" + stamp() + "\t" + one;
+        String line = (mine ? "1" : "0") + "\t" + (mono ? "1" : "0")
+                + "\t" + stamp() + "\t" + escapeChat(sender)
+                + "\t" + one;
         String next = old.length() == 0 ? line : old + "\n" + line;
         String[] all = next.split("\n");
         if (all.length > 120) {
@@ -995,7 +1195,9 @@ public class MainActivity extends Activity {
                 // a worker that does not accept the header yet, over https.
                 Api.R r = Api.req(root + "/clear", "POST", "", "",
                         "{\"k\":\"" + Board.esc(b.key) + "\"}", 10000, null, b.key);
-                if (!r.ok() && (r.code == 400 || r.code == 401 || r.code == 403
+                if (!r.ok() && root.toLowerCase(java.util.Locale.US)
+                                .startsWith("https://")
+                        && (r.code == 400 || r.code == 401 || r.code == 403
                         || r.code == 404 || r.code == 405)) {
                     r = Api.req(root + "/clear?k=" + Board.enc(b.key),
                             "GET", "", "", null, 10000, null, b.key);
@@ -1138,19 +1340,12 @@ public class MainActivity extends Activity {
             if (res == RESULT_OK && data != null) {
                 java.util.ArrayList<String> heard = data.getStringArrayListExtra(
                         android.speech.RecognizerIntent.EXTRA_RESULTS);
-                if (heard != null && !heard.isEmpty() && heard.get(0) != null
-                        && heard.get(0).trim().length() > 0) {
-                    String cur = visualTask == null ? "" : visualTask.getText().toString().trim();
-                    String said = heard.get(0).trim();
-                    if (visualTask != null) {
-                        visualTask.setText(cur.length() == 0 ? said : cur + " " + said);
-                        visualTask.setSelection(visualTask.getText().length());
-                    }
-                    visualSetStatus("اتكتبت المهمة من صوتك ✓ — راجعها واختار Guide أو Drive ودوس «ابدأ»");
-                    return;
-                }
+                if (heard != null && !heard.isEmpty())
+                    handleVoiceTranscript(heard.get(0));
+                else visualSetStatus("ما سمعتش حاجة — جرّب تاني أو اكتب المهمة بإيدك");
+            } else {
+                visualSetStatus("ما سمعتش حاجة — جرّب تاني أو اكتب المهمة بإيدك");
             }
-            visualSetStatus("ما سمعتش حاجة — جرّب تاني أو اكتب المهمة بإيدك");
             return;
         }
         if (res != RESULT_OK || data == null || data.getData() == null) return;
@@ -1188,7 +1383,7 @@ public class MainActivity extends Activity {
     }
 
     /** Media bubble: image thumbnail / audio play / file card. */
-    void addMediaBubble(String kind, String name, long size, android.net.Uri uri,
+    LinearLayout addMediaBubble(String kind, String name, long size, android.net.Uri uri,
                         java.io.File local, boolean mine, String who) {
         LinearLayout rowWrap = new LinearLayout(this);
         rowWrap.setOrientation(LinearLayout.HORIZONTAL);
@@ -1237,17 +1432,48 @@ public class MainActivity extends Activity {
                 12.5f, mine ? ONOUT : TXT);
         box.addView(label);
         if ("AUD".equals(kind)) {
+            TextView wave = t("▂▅▇▅▂▆▃▅▇▂▅▃▆▅▂▇▅▃", 14,
+                    mine ? ONOUT : ACCENT);
+            box.addView(wave);
+            if (local != null) {
+                // Duration lookup off the UI thread.
+                new Thread(() -> {
+                    try {
+                        android.media.MediaMetadataRetriever mmr =
+                                new android.media.MediaMetadataRetriever();
+                        mmr.setDataSource(local.getPath());
+                        long ms = Long.parseLong(mmr.extractMetadata(
+                                android.media.MediaMetadataRetriever
+                                        .METADATA_KEY_DURATION));
+                        mmr.release();
+                        String dur = String.format(java.util.Locale.US,
+                                " %d:%02d", ms / 60000, (ms / 1000) % 60);
+                        runOnUiThread(() -> wave.setText(
+                                "▂▅▇▅▂▆▃▅▇▂▅▃▆▅▂▇▅▃" + dur));
+                    } catch (Exception ignored) { }
+                }).start();
+            }
             TextView play = t("▶ تشغيل", 12, ACCENT);
             play.setPadding(0, dp(4), 0, 0);
             play.setOnClickListener(v -> playAudio(uri, local, play));
             box.addView(play);
         }
-        TextView meta = t((who == null ? "" : who + " · ") + stamp(), 10, mine ? ONOUT : DIM);
+        TextView meta = t((who == null ? "" : who + " · ") + stamp()
+                + (mine ? "  🕐" : ""), 10, mine ? ONOUT : DIM);
         meta.setGravity(Gravity.END);
         box.addView(meta);
+        bubbleMeta.put(rowWrap, meta);
         rowWrap.addView(box);
         msgs.addView(rowWrap);
         msgsScroll.post(() -> msgsScroll.fullScroll(View.FOCUS_DOWN));
+        String ref = local != null ? local.getAbsolutePath()
+                : uri != null ? uri.toString() : "";
+        saveChat(icon + " " + name
+                        + (size > 0 ? " · " + humanSize(size) : "")
+                        + (ref.length() > 0 ? " (" + ref + ")" : ""),
+                mine, false, who == null ? (mine ? "أنا" : "الطرف التاني")
+                        : who);
+        return rowWrap;
     }
 
     TextView playingBtn;
@@ -1335,11 +1561,13 @@ public class MainActivity extends Activity {
         final long size = uriSize(uri);
         final String kind = mime != null && mime.startsWith("image/") ? "IMG"
                 : mime != null && mime.startsWith("audio/") ? "AUD" : "FILE";
-        addMediaBubble(kind, name, size, uri, null, true, null);
+        final LinearLayout mediaRow =
+                addMediaBubble(kind, name, size, uri, null, true, null);
         final TextView state = sysLine("بيرفع " + name + "…", true);
         new Thread(() -> {
             String base = Store.base(this);
             if (base.length() == 0 || !Store.paired(this)) {
+                markBubble(mediaRow, "failed");
                 runOnUiThread(() -> state.setText("اربط الكمبيوتر الأول عشان المرفقات توصله"));
                 return;
             }
@@ -1354,6 +1582,7 @@ public class MainActivity extends Activity {
                 r = new Api.R(-1, "{}");
             }
             if (!r.ok()) {
+                markBubble(mediaRow, "failed");
                 final String why = Api.s(r.body, "error");
                 runOnUiThread(() -> state.setText("الرفع فشل"
                         + (why.length() > 0 ? " — " + why : " — الكمبيوتر ما ردش صح")));
@@ -1361,10 +1590,12 @@ public class MainActivity extends Activity {
             }
             final String saved = Api.s(r.body, "name");
             if (saved.length() == 0) {
+                markBubble(mediaRow, "failed");
                 runOnUiThread(() -> state.setText(
                         "الكمبيوتر ما أكدش حفظ الملف — جرّب تاني"));
                 return;
             }
+            markBubble(mediaRow, "delivered");
             final String note = signalAgents(kind, saved);
             runOnUiThread(() -> state.setText("وصل الكمبيوتر ✓ (" + saved + ") — " + note));
         }).start();
@@ -1437,11 +1668,13 @@ public class MainActivity extends Activity {
                 say("التسجيل كان قصير أو فاضي — ما اتبعتش");
                 return;
             }
-            addMediaBubble("AUD", f.getName(), f.length(), null, f, true, null);
+            final LinearLayout voiceRow = addMediaBubble(
+                    "AUD", f.getName(), f.length(), null, f, true, null);
             final TextView state = sysLine("بيرفع الصوت…", true);
             new Thread(() -> {
                 String base = Store.base(this);
                 if (base.length() == 0 || !Store.paired(this)) {
+                    markBubble(voiceRow, "failed");
                     runOnUiThread(() -> state.setText("رفع الصوت فشل — اربط الكمبيوتر الأول"));
                     return;
                 }
@@ -1453,6 +1686,7 @@ public class MainActivity extends Activity {
                     r = new Api.R(-1, "{}");
                 }
                 if (!r.ok()) {
+                    markBubble(voiceRow, "failed");
                     final String why = Api.s(r.body, "error");
                     runOnUiThread(() -> state.setText("رفع الصوت فشل"
                             + (why.length() > 0 ? " — " + why : " — الكمبيوتر ما ردش صح")));
@@ -1460,10 +1694,12 @@ public class MainActivity extends Activity {
                 }
                 String saved = Api.s(r.body, "name");
                 if (saved.length() == 0) {
+                    markBubble(voiceRow, "failed");
                     runOnUiThread(() -> state.setText(
                             "الكمبيوتر ما أكدش حفظ الصوت — جرّب تاني"));
                     return;
                 }
+                markBubble(voiceRow, "delivered");
                 final String note = signalAgents("AUD", saved);
                 runOnUiThread(() -> state.setText("الصوت وصل الكمبيوتر ✓ — " + note));
             }).start();
@@ -1471,7 +1707,8 @@ public class MainActivity extends Activity {
         }
         if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
                 != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 7);
+            // 45, not 7: 7 is also the notification-permission code.
+            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 45);
             say("اسمح بالميكروفون الأول");
             return;
         }
@@ -1494,6 +1731,13 @@ public class MainActivity extends Activity {
                 if (mic != null) mic.setBackground(round(CARD2, 13, LINE));
                 say("التسجيل وقف بخطأ — ما اتبعتش");
             }));
+            voiceRec.setOnInfoListener((mr, what, extra) -> {
+                if (what == android.media.MediaRecorder
+                        .MEDIA_RECORDER_INFO_MAX_DURATION_REACHED)
+                    runOnUiThread(() -> {
+                        if (voiceRec != null) toggleVoice(mic);
+                    });
+            });
             voiceRec.prepare();
             voiceRec.start();
             if (mic != null) mic.setBackground(round(BAD, 13, 0));
@@ -1619,20 +1863,21 @@ public class MainActivity extends Activity {
                             new Thread(() -> doUploadToFiles(uri, uniqueUploadName(name),
                                     mime, size)).start())
                     .setNegativeButton("استبدال", (d, w) ->
-                            new Thread(() -> doUploadToFiles(uri, name, mime, size)).start())
+                            new Thread(() -> doUploadToFiles(uri, name, mime, size, true)).start())
                     .setNeutralButton("إلغاء", (d, w) -> filesNote.setText("اتلغى الرفع"))
                     .show());
         }).start();
     }
 
-    void doUploadToFiles(android.net.Uri uri, String name, String mime, long size) {
+    void doUploadToFiles(android.net.Uri uri, String name, String mime, long size){doUploadToFiles(uri,name,mime,size,false);}
+    void doUploadToFiles(android.net.Uri uri, String name, String mime, long size, boolean replace) {
         runOnUiThread(() -> filesNote.setText("بيرفع " + name + "…"));
         String base = Store.base(this);
         Api.R r = new Api.R(-1, "{}");
         if (base.length() > 0 && Store.paired(this)) {
             try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
                 r = Api.uploadStream(base, "/api/files/upload", Store.token(this),
-                        Store.device(this), name, mime, in, size);
+                        Store.device(this), name, mime, in, size, replace);
             } catch (Exception ignored) { }
         }
         final Api.R rr = r;
@@ -1698,12 +1943,24 @@ public class MainActivity extends Activity {
         discoverLine.setText("بيدوّر… ");
         discoverList.removeAllViews();
         new Thread(() -> {
-            String hit = findOnce();
-            scanAsking.set(false);
+            String found = null;
+            try {
+                found = findOnce();
+            } catch (Throwable ignored) {
+                found = null;
+            } finally {
+                // Always release the scan slot, even if discovery threw:
+                // a wedged scanAsking would block every later scan.
+                scanAsking.set(false);
+                runOnUiThread(() -> {
+                    if (discoverBtn != null) discoverBtn.setEnabled(true);
+                });
+            }
+            final String hit = found;
             runOnUiThread(() -> {
                 if (hit == null) {
                     discoverLine.setText("مفيش كمبيوتر ظاهر");
-                    sysRow("مفيش حاجة ظاهرة؟ شغّل ALLOW-FIREWALL.bat على الكمبيوتر كمسؤول.");
+                    sysRow("مفيش حاجة ظاهرة؟ شغّل firewall.bat على الكمبيوتر كمسؤول.");
                     return;
                 }
                 discoverLine.setText("لقيت " + hit);
@@ -1879,12 +2136,66 @@ public class MainActivity extends Activity {
                 | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                 | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         root.addView(visualTask);
-        visualVoiceBtn = bigButton("🎙 قول المهمة بصوتك", false);
-        visualVoiceBtn.setOnClickListener(v -> startVisualVoice());
+        visualVoiceBtn = bigButton("🎙 دوس واتكلم · Push to talk", true);
+        // Push-to-talk: mic is open ONLY while the button is held.
+        // No always-listening, no background listening, ever.
+        visualVoiceBtn.setOnTouchListener((v, ev) -> {
+            if (ev.getAction() == MotionEvent.ACTION_DOWN) {
+                voicePttHeld = true;
+                // The button sits in a ScrollView: without this a
+                // slight finger drift lets the parent intercept the
+                // touch (ACTION_CANCEL) and cuts the recording off
+                // mid-sentence while the user is still holding.
+                if (v.getParent() != null)
+                    v.getParent().requestDisallowInterceptTouchEvent(true);
+                startVoicePtt();
+                return true;
+            }
+            if (ev.getAction() == MotionEvent.ACTION_UP
+                    || ev.getAction() == MotionEvent.ACTION_CANCEL) {
+                voicePttHeld = false;
+                if (v.getParent() != null)
+                    v.getParent().requestDisallowInterceptTouchEvent(false);
+                stopVoicePtt();
+                return true;
+            }
+            return true;
+        });
         LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         vlp.topMargin = dp(8);
         root.addView(visualVoiceBtn, vlp);
+        LinearLayout voiceRow = new LinearLayout(this);
+        voiceRow.setOrientation(LinearLayout.HORIZONTAL);
+        voiceLangBtn = bigButton(VoiceLogic.langLabel(voiceLangSetting()), false);
+        voiceLangBtn.setOnClickListener(v -> {
+            String next = VoiceLogic.nextLangSetting(voiceLangSetting());
+            Store.set(this, "voice_lang", next);
+            voiceLangBtn.setText(VoiceLogic.langLabel(next));
+            say("لغة الصوت: " + VoiceLogic.langLabel(next));
+        });
+        voiceTtsBtn = bigButton(voiceTtsOn() ? "🔊 الرد الصوتي: شغال" : "🔇 الرد الصوتي: مقفول", false);
+        voiceTtsBtn.setOnClickListener(v -> {
+            boolean on = !voiceTtsOn();
+            Store.set(this, "voice_tts", on ? "1" : "0");
+            voiceTtsBtn.setText(on ? "🔊 الرد الصوتي: شغال" : "🔇 الرد الصوتي: مقفول");
+            if (on) speakVoice("الرد الصوتي شغال");
+            else if (voiceTts != null) voiceTts.stop();
+        });
+        voiceRow.addView(voiceLangBtn, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams vtlp = new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        vtlp.setMargins(dp(8), 0, 0, 0);
+        voiceRow.addView(voiceTtsBtn, vtlp);
+        LinearLayout.LayoutParams vrlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vrlp.topMargin = dp(8);
+        root.addView(voiceRow, vrlp);
+        root.addView(hint("الصوت Push-to-talk بس: دوس وافضل دايس واتكلم وسيب. "
+                + "مفيش سماع دايم ولا سماع في الخلفية. الكلام بيتحول لنص وبيروح "
+                + "نفس طريق المهمة المكتوبة وموافقة الكمبيوتر. قول «إيقاف» أو "
+                + "stop عشان توقف، و«التالي» أو next في وضع Guide."));
 
         root.addView(head("الوضع · Mode"));
         LinearLayout modes = new LinearLayout(this);
@@ -1999,14 +2310,21 @@ public class MainActivity extends Activity {
             visualDriveBtn.setAlpha(visualRunning ? 0.6f : 1f);
             if (visualTask != null) visualTask.setEnabled(!visualRunning);
             if (visualVoiceBtn != null) {
-                visualVoiceBtn.setEnabled(!visualRunning);
-                visualVoiceBtn.setAlpha(visualRunning ? 0.45f : 1f);
+                // stays live while running so "إيقاف / stop" works by voice
+                visualVoiceBtn.setEnabled(true);
+                visualVoiceBtn.setAlpha(1f);
+                visualVoiceBtn.setText(voiceListening
+                        ? "🔴 بسمعك… سيب الزرار لما تخلص"
+                        : "🎙 دوس واتكلم · Push to talk");
             }
         });
     }
 
     void visualSetStatus(String s) {
         runOnUiThread(() -> { if (visualStatus != null) visualStatus.setText(s); });
+        if (s != null && (s.startsWith("خلصت المهمة") || s.startsWith("محتاج ردك")
+                || s.startsWith("⚠") || s.startsWith("الكمبيوتر ما قبلش")))
+            speakVoice(s.replace("✓", "").replace("⚠", "").replace("✋", ""));
     }
 
     void visualAppendLog(String line) {
@@ -2029,15 +2347,239 @@ public class MainActivity extends Activity {
         });
     }
 
-    void startVisualVoice() {
-        if (visualRunning) { say("في جلسة شغالة — وقّفها الأول"); return; }
+    String voiceLangSetting() {
+        return VoiceLogic.canonicalSetting(
+                Store.get(this, "voice_lang", "ar"));
+    }
+
+    boolean voiceTtsOn() { return "1".equals(Store.get(this, "voice_tts", "0")); }
+
+    /** Optional spoken reply (Arabic/English by text), toggle in the UI. */
+    void speakVoice(String text) {
+        if (!voiceTtsOn() || text == null || text.trim().length() == 0) return;
+        final String say = text.trim();
+        runOnUiThread(() -> {
+            if (destroyed) return;
+            if (voiceTts == null) {
+                pendingTtsText = say;
+                voiceTts = new android.speech.tts.TextToSpeech(this, status -> {
+                    if (destroyed) return;
+                    voiceTtsReady = status == android.speech.tts.TextToSpeech.SUCCESS;
+                    if (voiceTtsReady) {
+                        String pending = pendingTtsText;
+                        pendingTtsText = null;
+                        if (pending != null) speakVoice(pending);
+                    } else {
+                        // Init failed: drop the instance so the next
+                        // call retries instead of staying mute forever.
+                        try { voiceTts.shutdown(); } catch (Throwable ignored) { }
+                        voiceTts = null;
+                        pendingTtsText = null;
+                    }
+                });
+                return;
+            }
+            if (!voiceTtsReady) { pendingTtsText = say; return; }
+            java.util.Locale loc = "ar".equals(VoiceLogic.detectLang(say))
+                    ? new java.util.Locale("ar", "EG") : java.util.Locale.US;
+            int r = voiceTts.setLanguage(loc);
+            if (r == android.speech.tts.TextToSpeech.LANG_MISSING_DATA
+                    || r == android.speech.tts.TextToSpeech.LANG_NOT_SUPPORTED)
+                voiceTts.setLanguage(java.util.Locale.getDefault());
+            voiceTts.speak(say, android.speech.tts.TextToSpeech.QUEUE_FLUSH,
+                    null, "bridge-voice");
+        });
+    }
+
+    Intent voiceIntent() {
         Intent i = new Intent(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
         i.putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                 android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-        i.putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, "ar-EG");
-        i.putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT, "قول المهمة اللي عايزها تتعمل على الكمبيوتر");
+        String loc = VoiceLogic.recognizerLocale(voiceLangSetting());
+        if (loc.length() > 0) {
+            i.putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, loc);
+            i.putExtra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, loc);
+        }
+        i.putExtra(android.speech.RecognizerIntent.EXTRA_PROMPT,
+                "قول المهمة اللي عايزها تتعمل على الكمبيوتر");
+        i.putExtra(android.speech.RecognizerIntent.EXTRA_CALLING_PACKAGE,
+                getPackageName());
         i.putExtra(android.speech.RecognizerIntent.EXTRA_MAX_RESULTS, 3);
+        i.putExtra(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
+        return i;
+    }
+
+    /** Button held down: open the mic. Released: stop and transcribe. */
+    void startVoicePtt() {
+        if (voiceListening) {
+            // Pressed again while the previous utterance is still
+            // being transcribed: remember it, so onResults reopens
+            // the mic instead of leaving the user holding a dead
+            // button and speaking to nobody.
+            voicePttQueued = true;
+            return;
+        }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.RECORD_AUDIO}, 44);
+            visualSetStatus("اسمح بالمايك الأول وبعدين دوس واتكلم");
+            return;
+        }
+        if (!android.speech.SpeechRecognizer.isRecognitionAvailable(this)) {
+            startVisualVoice(); // system sheet fallback
+            return;
+        }
         try {
+            if (voiceRecognizer == null) {
+                final android.speech.SpeechRecognizer rec =
+                        android.speech.SpeechRecognizer
+                                .createSpeechRecognizer(this);
+                voiceRecognizer = rec;
+                rec.setRecognitionListener(
+                        new android.speech.RecognitionListener() {
+                    // Callbacks from a recognizer that onPause/onDestroy
+                    // already tore down (or replaced) must not act:
+                    // a queued result arriving in the background
+                    // would otherwise start a session by itself.
+                    boolean stale() {
+                        return destroyed || voiceRecognizer != rec;
+                    }
+                    public void onReadyForSpeech(android.os.Bundle b) {
+                        if (stale()) return;
+                        voiceListening = true;
+                        visualSetStatus("🔴 بسمعك… سيب الزرار لما تخلص");
+                        renderVisualButtons();
+                    }
+                    public void onBeginningOfSpeech() { }
+                    public void onRmsChanged(float v) { }
+                    public void onBufferReceived(byte[] b) { }
+                    public void onEndOfSpeech() { }
+                    public void onError(int error) {
+                        if (stale()) return;
+                        voiceListening = false;
+                        boolean restart = voicePttQueued && voicePttHeld
+                                && error != android.speech.SpeechRecognizer
+                                        .ERROR_RECOGNIZER_BUSY
+                                && error != android.speech.SpeechRecognizer
+                                        .ERROR_CLIENT
+                                && error != android.speech.SpeechRecognizer
+                                        .ERROR_AUDIO
+                                && error != android.speech.SpeechRecognizer
+                                        .ERROR_INSUFFICIENT_PERMISSIONS;
+                        voicePttQueued = false;
+                        if (error == android.speech.SpeechRecognizer
+                                        .ERROR_RECOGNIZER_BUSY
+                                || error == android.speech.SpeechRecognizer
+                                        .ERROR_CLIENT
+                                || error == android.speech.SpeechRecognizer
+                                        .ERROR_AUDIO) {
+                            try { rec.destroy(); }
+                            catch (Exception ignored) { }
+                            if (voiceRecognizer == rec)
+                                voiceRecognizer = null;
+                        }
+                        renderVisualButtons();
+                        if (error == android.speech.SpeechRecognizer
+                                .ERROR_INSUFFICIENT_PERMISSIONS)
+                            visualSetStatus("اسمح بالمايك الأول وبعدين دوس واتكلم");
+                        else if (error != android.speech.SpeechRecognizer.ERROR_NO_MATCH
+                                && error != android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
+                            visualSetStatus("ما سمعتش حاجة — دوس وافضل دايس واتكلم");
+                        // Explicit re-press was queued: try once more
+                        // (queued is already cleared, so no error loop).
+                        if (restart) startVoicePtt();
+                    }
+                    public void onResults(android.os.Bundle b) {
+                        if (stale()) return;
+                        voiceListening = false;
+                        renderVisualButtons();
+                        java.util.ArrayList<String> heard = b == null ? null
+                                : b.getStringArrayList(
+                                android.speech.SpeechRecognizer.RESULTS_RECOGNITION);
+                        if (heard != null && !heard.isEmpty()
+                                && heard.get(0) != null)
+                            handleVoiceTranscript(heard.get(0));
+                        else visualSetStatus("ما سمعتش حاجة — جرّب تاني");
+                        // Still holding from a re-press that landed
+                        // while this result was in flight: listen again.
+                        if (voicePttQueued && voicePttHeld) {
+                            voicePttQueued = false;
+                            startVoicePtt();
+                        } else {
+                            voicePttQueued = false;
+                        }
+                    }
+                    public void onPartialResults(android.os.Bundle b) {
+                        if (stale() || b == null) return;
+                        java.util.ArrayList<String> heard = b.getStringArrayList(
+                                android.speech.SpeechRecognizer.RESULTS_RECOGNITION);
+                        if (heard != null && !heard.isEmpty()
+                                && heard.get(0) != null
+                                && heard.get(0).trim().length() > 0)
+                            visualSetStatus("🎙 " + heard.get(0).trim());
+                    }
+                    public void onEvent(int t, android.os.Bundle b) { }
+                });
+            }
+            voiceListening = true;
+            renderVisualButtons();
+            Intent ptt = voiceIntent();
+            // Hold-to-talk: don't endpoint on a mid-sentence pause
+            // while the button is held; releasing it still stops
+            // and transcribes at once (stopListening). Hints only —
+            // recognizers that ignore them keep their defaults.
+            // Not set on the system-sheet fallback, where there is
+            // no release and this would just delay the result.
+            ptt.putExtra(android.speech.RecognizerIntent
+                    .EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10000);
+            ptt.putExtra(android.speech.RecognizerIntent
+                    .EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS,
+                    10000);
+            voiceRecognizer.startListening(ptt);
+        } catch (Exception e) {
+            voiceListening = false;
+            voicePttQueued = false;
+            // A recognizer that failed to start may be left busy;
+            // destroy it so the next press builds a fresh one
+            // instead of failing with ERROR_RECOGNIZER_BUSY.
+            if (voiceRecognizer != null) {
+                try { voiceRecognizer.destroy(); }
+                catch (Throwable ignored) { }
+                voiceRecognizer = null;
+            }
+            renderVisualButtons();
+            startVisualVoice();
+        }
+    }
+
+    void stopVoicePtt() {
+        voicePttQueued = false;
+        if (voiceRecognizer != null && voiceListening) {
+            try { voiceRecognizer.stopListening(); } catch (Exception ignored) { }
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int req, String[] perms,
+                                           int[] grants) {
+        super.onRequestPermissionsResult(req, perms, grants);
+        boolean granted = grants != null && grants.length > 0
+                && grants[0]
+                        == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if (req == 44) { // push-to-talk microphone
+            visualSetStatus(granted
+                    ? "المايك مسموح ✓ — دوس وافضل دايس واتكلم"
+                    : "المايك مش مسموح — فعّله من إعدادات التطبيق أو اكتب المهمة");
+        } else if (req == 45) { // voice-note microphone
+            say(granted ? "المايك مسموح ✓ — دوس وافضل دايس للتسجيل"
+                    : "المايك مش مسموح — فعّله من إعدادات التطبيق");
+        }
+    }
+
+    /** System recognizer sheet fallback (tap, speak, done). */
+    void startVisualVoice() {
+        try {
+            Intent i = voiceIntent();
             if (i.resolveActivity(getPackageManager()) == null) {
                 visualSetStatus("التعرف على الصوت مش متاح على الموبايل ده — اكتب المهمة بإيدك");
                 say("التعرف على الصوت مش متاح — اكتب المهمة");
@@ -2048,6 +2590,56 @@ public class MainActivity extends Activity {
             visualSetStatus("التعرف على الصوت مش متاح على الموبايل ده — اكتب المهمة بإيدك");
             say("التعرف على الصوت مش متاح — اكتب المهمة");
         }
+    }
+
+    /**
+     * A voice transcript enters the SAME pipeline as a typed task:
+     * Guide/Drive + explicit PC approval. Stop/next are local-only
+     * and can only stop/advance an already-approved session.
+     */
+    void handleVoiceTranscript(String saidRaw) {
+        final String said = saidRaw == null ? "" : saidRaw.trim();
+        if (said.length() == 0) {
+            visualSetStatus("ما سمعتش حاجة — جرّب تاني أو اكتب المهمة بإيدك");
+            return;
+        }
+        if (VoiceLogic.isStopCommand(said)) {
+            stopVisual();
+            visualSetStatus("اتوقفت بصوتك ⏹");
+            speakVoice("اتوقفت");
+            return;
+        }
+        if (VoiceLogic.isNextCommand(said) && visualRunning) {
+            if (visualWaitingNext) {
+                visualNext = true;
+                visualSetStatus("تمام — الاقتراح اللي بعده…");
+                speakVoice("التالي");
+                renderVisualButtons();
+            } else visualSetStatus("لسه بيجهز الخطوة — استنى الاقتراح");
+            return;
+        }
+        if (visualRunning) {
+            visualSetStatus("في جلسة شغالة — قول «إيقاف» عشان توقفها الأول");
+            speakVoice("في جلسة شغالة");
+            return;
+        }
+        runOnUiThread(() -> {
+            if (visualTask != null) {
+                visualTask.setText(said);
+                visualTask.setSelection(visualTask.getText().length());
+            }
+            visualSource = "voice";
+            if ("drive".equals(visualMode)) {
+                // Drive executes: confirm the transcript before firing.
+                visualSetStatus("سمعتك ✓ «" + said
+                        + "» — راجع المهمة ودوس «ابدأ» للتنفيذ");
+                speakVoice("سمعتك، راجع المهمة ودوس ابدأ");
+            } else {
+                visualSetStatus("سمعتك ✓ «" + said + "» — ببعتها للكمبيوتر للموافقة…");
+                speakVoice("سمعتك، ببعت للكمبيوتر للموافقة");
+                startVisual();
+            }
+        });
     }
 
     void startVisual() {
@@ -2067,6 +2659,8 @@ public class MainActivity extends Activity {
         if (task.length() == 0) { visualSetStatus("اكتب المهمة الأول أو قولها بصوتك 🎙"); return; }
         if (task.length() > 2000) { visualSetStatus("المهمة طويلة أوي — اختصرها لأقل من ٢٠٠٠ حرف"); return; }
         final String mode = "drive".equals(visualMode) ? "drive" : "guide";
+        final String source = "voice".equals(visualSource) ? "voice" : "typed";
+        visualSource = "typed";
         final int gen = ++visualGen;
         visualRunning = true;
         visualWaitingNext = false;
@@ -2077,7 +2671,7 @@ public class MainActivity extends Activity {
         visualAppendLog(("drive".equals(mode) ? "🖱 Drive" : "🧭 Guide")
                 + " — مستني موافقة الكمبيوتر (لحد ٥ دقايق)");
         renderVisualButtons();
-        new Thread(() -> visualLoop(gen, base, task, mode), "visual-control").start();
+        new Thread(() -> visualLoop(gen, base, task, mode, source), "visual-control").start();
     }
 
     /** Immediate local stop; the PC is told too. In-flight HTTP checks the generation before acting. */
@@ -2151,46 +2745,86 @@ public class MainActivity extends Activity {
         return s.length() > max ? s.substring(0, max) + "…" : s;
     }
 
+    /**
+     * String field only. A model/PC field that arrives as an object
+     * or array must never be displayed as its JSON or "[object
+     * Object]" — it reads as absent and the caller falls back.
+     */
+    static String visualStr(org.json.JSONObject o, String key) {
+        if (o == null) return "";
+        Object v = o.opt(key);
+        return v instanceof String ? (String) v : "";
+    }
+
     /** Human line for the log/history. Typed text is a length only, never the text. */
     static String visualDescribe(org.json.JSONObject a) {
-        String type = a.optString("type", "?");
+        if (a == null) return "action";
+        String type = visualStr(a, "type");
+        if (type.length() == 0) type = "?";
         StringBuilder sb = new StringBuilder(type);
         if (a.has("x") && a.has("y"))
             sb.append(" @ (").append(a.optInt("x")).append(",").append(a.optInt("y")).append(")");
         if (a.has("x2") && a.has("y2"))
             sb.append(" → (").append(a.optInt("x2")).append(",").append(a.optInt("y2")).append(")");
-        if ("type".equals(type)) sb.append(" (نص طوله ").append(a.optString("text", "").length()).append(" حرف)");
-        if ("key".equals(type)) sb.append(" ").append(a.optString("key", ""));
+        if ("type".equals(type)) {
+            int len = a.has("text_length") ? a.optInt("text_length")
+                    : visualStr(a, "text").length();
+            sb.append(" (نص طوله ").append(len).append(" حرف)");
+        }
+        if ("key".equals(type)) sb.append(" ").append(visualStr(a, "key"));
         if ("hotkey".equals(type)) {
             org.json.JSONArray ks = a.optJSONArray("keys");
             if (ks != null) {
                 sb.append(" ");
                 for (int i = 0; i < ks.length(); i++) {
                     if (i > 0) sb.append("+");
-                    sb.append(ks.optString(i, ""));
+                    Object k = ks.opt(i);
+                    sb.append(k instanceof String ? (String) k : "");
                 }
             }
         }
         if ("scroll".equals(type)) sb.append(" amount=").append(a.optInt("amount"));
-        if ("wait".equals(type)) sb.append(" ").append(a.optInt("seconds")).append("s");
-        String target = visualClip(a.optString("target", ""), 80);
+        if ("wait".equals(type))
+            sb.append(" ").append(String.format(java.util.Locale.US,
+                    "%.1fs", a.optDouble("seconds", 0)));
+        String target = visualClip(visualStr(a, "target"), 80);
         if (target.length() > 0) sb.append(" — ").append(target);
-        String reason = visualClip(a.optString("reason", ""), 120);
+        String reason = visualClip(visualStr(a, "reason"), 120);
         if (reason.length() > 0) sb.append(" · ").append(reason);
         if (a.optBoolean("requires_confirmation", false)) sb.append(" ⚠ محتاج تأكيد");
-        String msg = visualClip(a.optString("message", ""), 200);
+        String msg = visualClip(visualStr(a, "message"), 200);
         if (msg.length() > 0 && ("done".equals(type) || "ask_user".equals(type)))
             sb.append(" — ").append(msg);
         return sb.toString();
     }
 
-    void visualLoop(int gen, String base, String task, String mode) {
+    /**
+     * The summary line for a step: the PC's own summary string when it
+     * sends one, otherwise a description of the PC-normalized action
+     * (scaled scroll amount, normalized keys), otherwise the local
+     * action. A non-string summary is ignored, never rendered.
+     */
+    static String visualSummary(org.json.JSONObject reply,
+                                org.json.JSONObject normalized,
+                                org.json.JSONObject local) {
+        String summary = visualClip(visualStr(reply, "summary"), 300);
+        if (summary.length() > 0) return summary;
+        if (normalized != null) return visualDescribe(normalized);
+        return visualDescribe(local);
+    }
+
+    void visualLoop(int gen, String base, String task, String mode, String source) {
         String session = "";
         boolean needStop = false;
         try {
             org.json.JSONObject req = new org.json.JSONObject();
             req.put("task", task);
             req.put("mode", mode);
+            req.put("source", source);
+            // Allowlist only: ar-EG / en-US / auto (never a raw stored
+            // value, never empty for a voice task).
+            req.put("voice_lang", "voice".equals(source)
+                    ? VoiceLogic.voiceLangForPc(voiceLangSetting()) : "");
             req.put("max_steps", 30);
             req.put("minutes", 15);
             Api.R r = Api.post(base, "/api/visual/request", Store.token(this),
@@ -2200,20 +2834,20 @@ public class MainActivity extends Activity {
             if (!visualAlive(gen)) {
                 // Stopped/destroyed while the request was in flight: do not
                 // leave an orphaned waiting-approval session on the PC.
-                String orphan = ro == null ? "" : ro.optString("session", "");
+                String orphan = ro == null ? "" : visualStr(ro, "session");
                 if (orphan.length() > 0)
                     postVisualStop(base, Store.token(this), Store.device(this), orphan);
                 return;
             }
             if (!r.ok() || ro == null || !ro.optBoolean("ok", r.ok())) {
-                String why = ro == null ? "" : ro.optString("error", "");
+                String why = ro == null ? "" : visualStr(ro, "error");
                 if (why.length() == 0) why = Board.field(r.body, "error");
                 visualSetStatus("الكمبيوتر ما قبلش الطلب"
                         + (why.length() == 0 ? " (" + r.code + ")" : ": " + visualClip(why, 300)));
                 visualAppendLog("✗ الطلب اترفض" + (why.length() == 0 ? "" : ": " + visualClip(why, 200)));
                 return;
             }
-            session = ro.optString("session", "");
+            session = visualStr(ro, "session");
             if (session.length() == 0) {
                 visualSetStatus("الكمبيوتر رد من غير رقم جلسة — جرّب تاني");
                 return;
@@ -2222,7 +2856,8 @@ public class MainActivity extends Activity {
             int maxSteps = ro.optInt("max_steps", 30);
             if (maxSteps < 1) maxSteps = 30;
             if (maxSteps > 30) maxSteps = 30;
-            String state = ro.optString("state", "waiting_approval");
+            String state = visualStr(ro, "state");
+            if (state.length() == 0) state = "waiting_approval";
 
             // ---- wait for the PC to approve this phone (up to 5 minutes) ----
             if (!"running".equals(state)) {
@@ -2235,19 +2870,19 @@ public class MainActivity extends Activity {
                     if (!visualAlive(gen)) return;
                     org.json.JSONObject v = visualStatusObj(base);
                     if (v == null) continue;
-                    String vs = v.optString("session", "");
+                    String vs = visualStr(v, "session");
                     if (vs.length() > 0 && !vs.equals(session)) {
                         visualSetStatus("في جلسة تحكم تانية على الكمبيوتر — مستني دي تخلص أو تتقفل من الكمبيوتر…");
                         continue;
                     }
-                    state = v.optString("state", "");
+                    state = visualStr(v, "state");
                     if ("running".equals(state) || "waiting_confirmation".equals(state)) {
                         approved = true;
                         break;
                     }
                     if (visualFinalState(state)) {
-                        String why = v.optString("error", "");
-                        if (why.length() == 0) why = v.optString("result", "");
+                        String why = visualStr(v, "error");
+                        if (why.length() == 0) why = visualStr(v, "result");
                         visualSetStatus("الجلسة ما بدأتش: " + visualStateAr(state)
                                 + (why.length() == 0 ? "" : " — " + visualClip(why, 300)));
                         visualAppendLog("✗ " + visualStateAr(state)
@@ -2327,6 +2962,8 @@ public class MainActivity extends Activity {
                 payload.put("action", action);
                 Api.R ar = Api.post(base, "/api/visual/action", Store.token(this),
                         Store.device(this), payload.toString());
+                if (ar.code == 429) { try{Thread.sleep(400);}catch(InterruptedException e){return;}
+                    ar = Api.post(base, "/api/visual/action", Store.token(this), Store.device(this), payload.toString()); }
                 if (!visualAlive(gen)) return;
                 org.json.JSONObject ao = null;
                 try { ao = new org.json.JSONObject(ar.body); } catch (Exception ignored) { }
@@ -2336,19 +2973,21 @@ public class MainActivity extends Activity {
                     visualAppendLog("✗ خطوة " + step + ": رد مش مفهوم من الكمبيوتر");
                     return;
                 }
-                String aState = ao.optString("state", ar.ok() ? "running" : "error");
+                String aState = visualStr(ao, "state");
+                if (aState.length() == 0) aState = ar.ok() ? "running" : "error";
                 boolean executed = ao.optBoolean("executed", false);
-                String note = ao.optString("note", "");
-                String aErr = ao.optString("error", "");
+                String note = visualStr(ao, "note");
+                String aErr = visualStr(ao, "error");
                 org.json.JSONObject norm = ao.optJSONObject("action");
                 showVisualShot(null, norm != null && norm.has("x") ? norm : action);
 
-                String type = action.optString("type", "");
-                String line = step + "/" + maxSteps + " " + visualDescribe(action)
+                String type = visualStr(action, "type");
+                String summary = visualSummary(ao, norm, action);
+                String line = step + "/" + maxSteps + " " + summary
                         + (executed ? " ✓ اتنفذ" : ("guide".equals(mode) ? " (اقتراح — ما اتنفذش)" : " (ما اتنفذش)"))
                         + (note.length() == 0 ? "" : " · " + visualClip(note, 160));
                 visualAppendLog(line);
-                history.add(step + ". " + visualDescribe(action)
+                history.add(step + ". " + summary
                         + (executed ? " [executed]" : " [proposed, NOT executed]")
                         + (note.length() == 0 ? "" : " note: " + visualClip(note, 120)));
                 while (history.size() > 12) history.remove(0);
@@ -2361,16 +3000,16 @@ public class MainActivity extends Activity {
                     return;
                 }
                 if ("done".equals(aState) || "done".equals(type)) {
-                    if (!"done".equals(aState)) needStop = true;
-                    String msg = action.optString("message", "");
+                    // Preserve PC state; no /api/visual/stop for done.
+                    String msg = visualStr(action, "message");
                     if (msg.length() == 0) msg = note;
                     visualSetStatus("خلصت المهمة ✓" + (msg.length() == 0 ? "" : " — " + visualClip(msg, 400)));
                     visualAppendLog("✓ خلصت" + (msg.length() == 0 ? "" : ": " + visualClip(msg, 300)));
                     return;
                 }
                 if ("ask_user".equals(aState) || "ask_user".equals(type)) {
-                    needStop = true;
-                    String msg = action.optString("message", "");
+                    // Preserve PC state="ask_user" + question; no stop call.
+                    String msg = visualStr(action, "message");
                     if (msg.length() == 0) msg = note;
                     if (msg.length() == 0) msg = aErr;
                     visualSetStatus("محتاج ردك ✋ " + visualClip(msg, 400)
@@ -2398,12 +3037,12 @@ public class MainActivity extends Activity {
                         if (!visualAlive(gen)) return;
                         org.json.JSONObject v = visualStatusObj(base);
                         if (v == null) continue;
-                        String vs = v.optString("session", "");
+                        String vs = visualStr(v, "session");
                         if (vs.length() > 0 && !vs.equals(session)) continue;
-                        String st = v.optString("state", "");
+                        String st = visualStr(v, "state");
                         if ("waiting_confirmation".equals(st)) {
                             org.json.JSONObject pend = v.optJSONObject("pending");
-                            String why = pend == null ? "" : pend.optString("reason", "");
+                            String why = pend == null ? "" : visualStr(pend, "reason");
                             visualSetStatus("⚠ الكمبيوتر مستني تأكيدك"
                                     + (why.length() == 0 ? "" : " (" + visualClip(why, 160) + ")")
                                     + " — أكّد أو ارفض من صفحة الكمبيوتر");
@@ -2411,8 +3050,8 @@ public class MainActivity extends Activity {
                         }
                         if ("running".equals(st)) { outcome = "running"; break; }
                         if (visualFinalState(st)) {
-                            String why = v.optString("error", "");
-                            if (why.length() == 0) why = v.optString("result", "");
+                            String why = visualStr(v, "error");
+                            if (why.length() == 0) why = visualStr(v, "result");
                             outcome = st;
                             visualSetStatus(visualStateAr(st)
                                     + (why.length() == 0 ? "" : " — " + visualClip(why, 300)));
@@ -2480,6 +3119,7 @@ public class MainActivity extends Activity {
 
     /** Display the step screenshot; with coords, draw the marker on a copy only. */
     volatile android.graphics.Bitmap visualBmp;
+    volatile android.graphics.Bitmap visualShownBmp;
 
     void showVisualShot(byte[] jpeg, org.json.JSONObject coords) {
         try {
@@ -2525,7 +3165,19 @@ public class MainActivity extends Activity {
                 }
             }
             final android.graphics.Bitmap out = shown;
-            runOnUiThread(() -> { if (visualShot != null) visualShot.setImageBitmap(out); });
+            final android.graphics.Bitmap oldShown = visualShownBmp;
+            final android.graphics.Bitmap oldBmp = visualBmp;
+            visualShownBmp = out;
+            runOnUiThread(() -> {
+                if (visualShot != null) visualShot.setImageBitmap(out);
+                // Recycle only after the new frame is on screen, and
+                // never the bitmap just displayed.
+                if (oldShown != null && oldShown != out
+                        && !oldShown.isRecycled()) oldShown.recycle();
+                if (oldBmp != null && oldBmp != out
+                        && oldBmp != oldShown && !oldBmp.isRecycled())
+                    oldBmp.recycle();
+            });
         } catch (Throwable ignored) { }
     }
 
@@ -2554,25 +3206,125 @@ public class MainActivity extends Activity {
             if (required) throw new VisualInvalid("ناقص إحداثي " + name);
             return -1;
         }
-        double d = o.optDouble(name, Double.NaN);
-        if (Double.isNaN(d) || Double.isInfinite(d))
+        Object v = o.opt(name);
+        if (!(v instanceof Number))
             throw new VisualInvalid("إحداثي " + name + " مش رقم");
-        long v = Math.round(d);
-        if (v < 0) v = 0;
-        if (v > 1000) v = 1000;
-        return (int) v;
+        double d = ((Number) v).doubleValue();
+        if (Double.isNaN(d) || Double.isInfinite(d) || d < 0 || d > 1000)
+            throw new VisualInvalid("إحداثي " + name + " برا 0..1000");
+        return (int) Math.round(d);
     }
 
+    /** The PC's key allowlist, mirrored so a bad key never leaves the phone. */
+    static final java.util.Set<String> VISUAL_KEYS = new java.util.HashSet<>(
+            java.util.Arrays.asList(
+                    "backspace", "tab", "enter", "shift", "ctrl", "alt",
+                    "pause", "capslock", "esc", "escape", "space", "pageup",
+                    "pagedown", "end", "home", "left", "right", "up", "down",
+                    "insert", "delete", "win", "menu",
+                    "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9",
+                    "f10", "f11", "f12", "minus", "equal", "comma", "period",
+                    "slash", "backslash", "semicolon", "quote",
+                    "leftbracket", "rightbracket", "backquote"));
+
+    /**
+     * Normalize a key name exactly like the PC (lowercase, spaces and
+     * underscores dropped, same aliases), then check the allowlist.
+     * "meta"/"super"/"cmd" fold to "win" — the PC maps meta to the
+     * same Windows key, so the blocked-combo check below must see it
+     * as win, not as a different key that slips past win+r/win+x.
+     */
     static String visualKeyName(String k) throws VisualInvalid {
-        k = k == null ? "" : k.trim();
-        if (k.length() == 0 || k.length() > 30 || !k.matches("[A-Za-z0-9_+\\- ]+"))
-            throw new VisualInvalid("اسم زرار مش صالح");
-        return k;
+        String name = k == null ? "" : k.trim().toLowerCase(java.util.Locale.US)
+                .replace(" ", "").replace("_", "");
+        switch (name) {
+            case "control": name = "ctrl"; break;
+            case "command": case "windows": case "meta":
+            case "super": case "cmd": name = "win"; break;
+            case "return": name = "enter"; break;
+            case "del": name = "delete"; break;
+            case "pgup": case "page-up": name = "pageup"; break;
+            case "pgdn": case "page-down": name = "pagedown"; break;
+            case "arrowleft": name = "left"; break;
+            case "arrowright": name = "right"; break;
+            case "arrowup": name = "up"; break;
+            case "arrowdown": name = "down"; break;
+            default: break;
+        }
+        if (name.length() == 1 && Character.isLetterOrDigit(name.charAt(0)))
+            return name;
+        if (!VISUAL_KEYS.contains(name))
+            throw new VisualInvalid("اسم زرار مش مسموح: " + visualClip(k, 30));
+        return name;
+    }
+
+    /**
+     * Blocked hotkeys, as key SETS exactly like the PC's frozensets:
+     * order does not matter, and no spelling of the combo gets past.
+     */
+    static final java.util.Set<java.util.Set<String>> VISUAL_BLOCKED_HOTKEYS =
+            new java.util.HashSet<>(java.util.Arrays.asList(
+                    new java.util.HashSet<>(java.util.Arrays.asList(
+                            "ctrl", "alt", "delete")),
+                    new java.util.HashSet<>(java.util.Arrays.asList(
+                            "ctrl", "shift", "esc")),
+                    new java.util.HashSet<>(java.util.Arrays.asList(
+                            "ctrl", "shift", "escape")),
+                    new java.util.HashSet<>(java.util.Arrays.asList(
+                            "win", "r")),
+                    new java.util.HashSet<>(java.util.Arrays.asList(
+                            "win", "x")),
+                    new java.util.HashSet<>(java.util.Arrays.asList(
+                            "alt", "f4")),
+                    new java.util.HashSet<>(java.util.Arrays.asList(
+                            "win", "l")),
+                    new java.util.HashSet<>(java.util.Arrays.asList(
+                            "ctrl", "w"))));
+
+    /**
+     * Typing that can submit (a newline is an Enter) or that looks like
+     * a credential always needs the PC user's confirmation, whatever
+     * the model claimed in requires_confirmation.
+     */
+    static boolean visualTypeNeedsConfirmation(String text, String target,
+                                               String reason, String message) {
+        if (text == null) return false;
+        if (text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0) return true;
+        String hay = ((target == null ? "" : target) + " "
+                + (reason == null ? "" : reason) + " "
+                + (message == null ? "" : message) + " " + text)
+                .toLowerCase(java.util.Locale.US);
+        String[] credential = {"password", "passwd", "passcode", "otp",
+                "verification code", "one-time code", "2fa", "cvv",
+                "card number", "credit card", "api key", "api_key",
+                "secret", "token", "credential", "pin code",
+                "كلمة السر", "كلمة المرور", "رمز التحقق", "رمز التأكيد",
+                "رقم البطاقة", "بيانات الدفع"};
+        for (String w : credential) if (hay.contains(w)) return true;
+        String t = text.trim();
+        if (t.matches("\\d{4,8}")) return true;          // OTP-like code alone
+        if (t.matches(".*\\d(?:[ -]?\\d){12,18}.*")) return true;  // card-like run
+        if (t.length() >= 24 && t.indexOf(' ') < 0 && t.indexOf('\t') < 0) {
+            boolean letter = false, digit = false;   // token-like single blob
+            for (int i = 0; i < t.length(); i++) {
+                char ch = t.charAt(i);
+                if (Character.isLetter(ch)) letter = true;
+                if (Character.isDigit(ch)) digit = true;
+            }
+            if (letter && digit) return true;
+        }
+        return false;
     }
 
     /** Client-side whitelist: only the contracted fields ever reach the PC. */
     static org.json.JSONObject validateVisualAction(org.json.JSONObject o) throws VisualInvalid {
-        String type = o.optString("type", "").trim().toLowerCase(java.util.Locale.US);
+        String type = visualStr(o, "type").trim()
+                .toLowerCase(java.util.Locale.US).replace('-', '_')
+                .replace(' ', '_');
+        if (type.equals("doubleclick")) type = "double_click";
+        if (type.equals("rightclick")) type = "right_click";
+        if (type.equals("ask")) type = "ask_user";
+        if (type.equals("finish") || type.equals("complete")) type = "done";
         java.util.HashSet<String> allowed = new java.util.HashSet<>(java.util.Arrays.asList(
                 "move", "click", "double_click", "right_click", "drag", "scroll",
                 "type", "key", "hotkey", "wait", "done", "ask_user"));
@@ -2583,7 +3335,7 @@ public class MainActivity extends Activity {
             boolean point = type.equals("move") || type.equals("click")
                     || type.equals("double_click") || type.equals("right_click")
                     || type.equals("drag");
-            if (point || type.equals("scroll") || type.equals("type")) {
+            if (point || type.equals("scroll")) {
                 int x = visualCoord(o, "x", point);
                 int y = visualCoord(o, "y", point);
                 if (x >= 0 && y >= 0) { a.put("x", x); a.put("y", y); }
@@ -2594,49 +3346,103 @@ public class MainActivity extends Activity {
                 a.put("y2", visualCoord(o, "y2", true));
             }
             if (type.equals("scroll")) {
-                int amount = o.optInt("amount", -5);
-                if (amount == 0) amount = -5;
-                if (amount < -20) amount = -20;
-                if (amount > 20) amount = 20;
+                // Same units as the PC: wheel delta, typical -600/+600
+                // (5 notches x 120). A small notch count (-20..20)
+                // scales x120; zero or beyond +-2400 is refused, not
+                // clamped into a different scroll than was proposed.
+                Object rawAmount = o.opt("amount");
+                if (rawAmount != null && !(rawAmount instanceof Number))
+                    throw new VisualInvalid("scroll amount مش رقم");
+                int amount = rawAmount == null ? -600
+                        : (int) ((Number) rawAmount).doubleValue();
+                if (amount != 0 && Math.abs(amount) <= 20) amount *= 120;
+                if (amount == 0 || Math.abs(amount) > 2400)
+                    throw new VisualInvalid("scroll amount لازم -2400..2400 ومش صفر");
                 a.put("amount", amount);
             }
             if (type.equals("type")) {
-                String text = o.optString("text", "");
+                String text = visualStr(o, "text");
                 if (text.length() == 0) throw new VisualInvalid("أكشن type من غير نص");
                 if (text.length() > 2000) throw new VisualInvalid("النص طويل أوي");
+                for (int i = 0; i < text.length(); i++) {
+                    char ch = text.charAt(i);
+                    if ((ch < 0x20 && ch != '\t' && ch != '\n' && ch != '\r')
+                            || ch == 0x7f)
+                        throw new VisualInvalid("النص فيه رموز تحكم");
+                }
                 a.put("text", text);
             }
-            if (type.equals("key")) a.put("key", visualKeyName(o.optString("key", "")));
+            if (type.equals("key")) a.put("key", visualKeyName(visualStr(o, "key")));
             if (type.equals("hotkey")) {
-                org.json.JSONArray ks = o.optJSONArray("keys");
-                if (ks == null || ks.length() == 0 || ks.length() > 5)
-                    throw new VisualInvalid("hotkey من غير أزرار صالحة");
+                // Array of keys, or one "ctrl+shift+t" string like the PC.
+                java.util.List<String> rawKeys = new java.util.ArrayList<>();
+                Object keysObj = o.opt("keys");
+                if (keysObj instanceof org.json.JSONArray) {
+                    org.json.JSONArray ks = (org.json.JSONArray) keysObj;
+                    for (int i = 0; i < ks.length(); i++) {
+                        Object k = ks.opt(i);
+                        if (!(k instanceof String))
+                            throw new VisualInvalid("hotkey فيه زرار مش نص");
+                        rawKeys.add((String) k);
+                    }
+                } else if (keysObj instanceof String) {
+                    for (String k : ((String) keysObj).trim().split("[+\\s]+"))
+                        if (k.length() > 0) rawKeys.add(k);
+                }
+                if (rawKeys.size() < 2 || rawKeys.size() > 4)
+                    throw new VisualInvalid("hotkey لازم 2..4 أزرار");
                 org.json.JSONArray clean = new org.json.JSONArray();
-                for (int i = 0; i < ks.length(); i++)
-                    clean.put(visualKeyName(ks.optString(i, "")));
+                java.util.Set<String> combo = new java.util.HashSet<>();
+                for (String k : rawKeys) {
+                    String name = visualKeyName(k);
+                    if (!combo.add(name))
+                        throw new VisualInvalid("hotkey فيه زرار متكرر");
+                    clean.put(name);
+                }
+                // Superset blocking: adding a modifier (ctrl+shift+w,
+                // win+shift+r, ctrl+alt+shift+delete) must not slip a
+                // blocked combo past an exact-set check.
+                for (java.util.Set<String> blocked : VISUAL_BLOCKED_HOTKEYS)
+                    if (combo.containsAll(blocked))
+                        throw new VisualInvalid("الاختصار ده ممنوع");
                 a.put("keys", clean);
             }
             if (type.equals("wait")) {
-                int sec = o.optInt("seconds", 1);
-                if (sec < 0) sec = 0;
-                if (sec > 30) sec = 30;
+                // Same bounds as the PC: 0.1..10 seconds, refused
+                // outside them instead of clamped.
+                Object rawSec = o.opt("seconds");
+                if (rawSec != null && !(rawSec instanceof Number))
+                    throw new VisualInvalid("wait seconds مش رقم");
+                double sec = rawSec == null ? 1
+                        : ((Number) rawSec).doubleValue();
+                if (Double.isNaN(sec) || Double.isInfinite(sec)
+                        || sec < 0.1 || sec > 10)
+                    throw new VisualInvalid("wait لازم 0.1..10 ثواني");
                 a.put("seconds", sec);
             }
-            String target = visualClip(o.optString("target", ""), 200);
-            String reason = visualClip(o.optString("reason", ""), 300);
-            String message = visualClip(o.optString("message", ""), 500);
+            String target = visualClip(visualStr(o, "target"), 200);
+            String reason = visualClip(visualStr(o, "reason"), 300);
+            String message = visualClip(visualStr(o, "message"), 500);
             if (target.length() > 0) a.put("target", target);
             if (reason.length() > 0) a.put("reason", reason);
             if (message.length() > 0 || type.equals("done") || type.equals("ask_user"))
                 a.put("message", message.length() == 0
                         ? (type.equals("done") ? "المهمة خلصت" : "محتاج توضيح منك") : message);
-            boolean confirm = o.optBoolean("requires_confirmation", false);
+            Object confirmObj = o.opt("requires_confirmation");
+            boolean confirm = confirmObj instanceof Boolean
+                    ? (Boolean) confirmObj
+                    : confirmObj instanceof String
+                            && ((String) confirmObj).trim()
+                                    .equalsIgnoreCase("true");
             String hay = (target + " " + reason).toLowerCase(java.util.Locale.US);
             String[] sensitive = {"delete", "remove", "send", "submit", "purchase", "buy",
                     "pay", "install", "uninstall", "overwrite", "discard",
                     "حذف", "احذف", "إرسال", "ارسال", "ابعت", "شراء", "اشتري", "دفع",
                     "تثبيت", "إلغاء تثبيت", "استبدال"};
             for (String w : sensitive) if (hay.contains(w)) { confirm = true; break; }
+            if (type.equals("type") && visualTypeNeedsConfirmation(
+                    a.optString("text", ""), target, reason, message))
+                confirm = true;
             a.put("requires_confirmation", confirm);
         } catch (VisualInvalid e) {
             throw e;
@@ -2669,10 +3475,13 @@ public class MainActivity extends Activity {
                 + "Coordinates are integers normalized to 0-1000 across the whole screenshot "
                 + "(x left-to-right, y top-to-bottom). Aim at the center of the target element. "
                 + "Include only the fields your action needs. There is NO shell/command action.\n"
-                + "scroll: amount negative scrolls down, positive scrolls up (typical -5/+5). "
+                + "scroll: amount is a wheel delta, negative scrolls down, positive up "
+                + "(typical -600/+600, range -2400..2400, never 0). "
                 + "type: the exact text to type. key: one key name such as Enter, Tab, Escape, "
                 + "Backspace, Delete, Home, End, Page_Up, Page_Down, space, or a single character. "
-                + "hotkey: keys array such as [\"ctrl\",\"s\"]. wait: seconds to wait for loading.\n"
+                + "hotkey: 2-4 keys such as [\"ctrl\",\"s\"] (win+r, win+x, win+l, "
+                + "alt+f4 and ctrl+w are blocked, including with extra modifiers). "
+                + "wait: seconds 0.1-10 to wait for loading.\n"
                 + "Mode: " + mode + ". "
                 + ("guide".equals(mode)
                         ? "GUIDE mode: your action will NOT be executed; it is only shown to the user "
@@ -2927,14 +3736,33 @@ public class MainActivity extends Activity {
     void renderPlatformFields() {
         if (platformFields == null) return;
         String platform = selectedPlatform();
-        // Keep unsaved non-secret typing across a platform switch.
-        String botName = botNameBox == null ? Store.providerBotName(this)
-                : botNameBox.getText().toString();
-        String baseUrl = baseUrlBox == null ? "" : baseUrlBox.getText().toString().trim();
-        String model = modelBox == null ? "" : modelBox.getText().toString().trim();
-        String chatId = allowedChatBox == null
-                ? Store.providerAllowedChatId(this)
-                : allowedChatBox.getText().toString();
+        // Keep unsaved non-secret typing across a platform switch,
+        // including through a platform that has no field for it
+        // (chat id typed on Telegram, switch to an AI platform and
+        // back: the typed id must still be there, not the stored
+        // one). Pending values live in fields, not just locals.
+        if (botNameBox != null)
+            pendingBotName = botNameBox.getText().toString();
+        if (baseUrlBox != null)
+            pendingBaseUrl = baseUrlBox.getText().toString().trim();
+        if (modelBox != null)
+            pendingModel = modelBox.getText().toString().trim();
+        if (pendingBasePlatform != null
+                && !pendingBasePlatform.equals(platform)) {
+            // Endpoint/model typed for one platform must not follow
+            // the saved key to another platform.
+            pendingBaseUrl = null;
+            pendingModel = null;
+        }
+        pendingBasePlatform = platform;
+        if (allowedChatBox != null)
+            pendingChatId = allowedChatBox.getText().toString();
+        String botName = pendingBotName != null ? pendingBotName
+                : Store.providerBotName(this);
+        String baseUrl = pendingBaseUrl != null ? pendingBaseUrl : "";
+        String model = pendingModel != null ? pendingModel : "";
+        String chatId = pendingChatId != null ? pendingChatId
+                : Store.providerAllowedChatId(this);
         platformFields.removeAllViews();
         botNameBox = null; apiKeyBox = null; botTokenBox = null;
         baseUrlBox = null; modelBox = null; allowedChatBox = null;
@@ -2981,7 +3809,10 @@ public class MainActivity extends Activity {
             platformFields.addView(telegramStatus);
             renderTelegramStatus();
             telegramSwitch.setOnCheckedChangeListener(
-                    (btn, checked) -> setTelegramListeningUi(checked));
+                    (btn, checked) -> {
+                        if (!suppressTelegramSwitch)
+                            setTelegramListeningUi(checked);
+                    });
         } else {
             platformFields.addView(hint("اسم الوكيل (bot_name) — اختياري، "
                     + "بيظهر فوق الردود"));
@@ -3027,24 +3858,63 @@ public class MainActivity extends Activity {
     }
 
     void stopPollServiceIfIdle() {
+        // Wake the polling thread now (disconnect the long poll,
+        // abandon in-flight Telegram work) instead of letting it run
+        // on until the current poll/command finishes. Only when
+        // Telegram is actually off: toggling the Board must not
+        // abort a Telegram command in flight.
+        if (!Store.telegramListening(this)) PollService.pokeTelegram();
         if (!"1".equals(Store.get(this, "board_on", "0"))
                 && !Store.telegramListening(this)) {
             stopService(new Intent(this, PollService.class));
         }
     }
 
+    boolean suppressProviderSync;
+
+    /** Reflect the stored listening flag on the switch, silently. */
+    void syncTelegramSwitch() {
+        if (telegramSwitch == null) return;
+        boolean want = Store.telegramListening(this);
+        if (telegramSwitch.isChecked() == want) return;
+        suppressTelegramSwitch = true;
+        try { telegramSwitch.setChecked(want); }
+        finally { suppressTelegramSwitch = false; }
+    }
+
     void setTelegramListeningUi(boolean on) {
         if (on) {
             // Save typed bot fields first so the toggle never starts
-            // polling with stale credentials.
-            saveProviderSettings();
+            // polling with stale credentials. Sync is suppressed until
+            // listening=true is stored, then runs once.
+            suppressProviderSync = true;
+            boolean saved;
+            try { saved = saveProviderSettings(); }
+            finally { suppressProviderSync = false; }
+            if (!saved) {
+                syncTelegramSwitch();
+                return;
+            }
+            // A non-empty token is not enough: a malformed one can
+            // never poll, and starting anyway left a foreground
+            // service running with the switch on and nothing
+            // working. Keep the typed fields on screen (no UI
+            // refresh) so the user can fix them in place.
             if (!"telegram".equals(Store.providerPlatform(this))
-                    || Store.providerBotToken(this).length() == 0
+                    || !TelegramLogic.validBotToken(
+                            Store.providerBotToken(this))
                     || !TelegramLogic.validChatId(
                             Store.providerAllowedChatId(this))) {
                 Store.setTelegramListening(this, false);
-                refreshProviderUi();
-                say("حط bot_token وallowed_chat_id صحيح واحفظ الأول");
+                syncTelegramSwitch();
+                renderPlatformStatus();
+                renderTelegramStatus();
+                say(!TelegramLogic.validBotToken(
+                                Store.providerBotToken(this))
+                        ? "توكن البوت مش صحيح — انسخه كامل من BotFather "
+                                + "(أرقام، نقطتين، وبعده الحروف)"
+                        : "رقم الشات مش صحيح — حط allowed_chat_id "
+                                + "رقم بس، والمجموعة رقمها بيبدأ بـ -");
                 return;
             }
             askNotifyPermission();
@@ -3056,16 +3926,22 @@ public class MainActivity extends Activity {
                 Store.setTelegramListening(this, false);
                 say("Telegram polling ما اشتغلش — افتح التطبيق وجرّب تاني");
             }
-            refreshProviderUi();
+            renderPlatformStatus();
+            renderTelegramStatus();
+            if (Store.providerSync(this)) syncProviderWithPc(false);
         } else {
             Store.setTelegramListening(this, false);
             stopPollServiceIfIdle();
-            refreshProviderUi();
+            renderPlatformStatus();
+            renderTelegramStatus();
             say("وقف استقبال تيليجرام");
         }
     }
 
     void renderTelegramStatus() {
+        // The poll loop can turn listening off by itself (invalid
+        // config); keep the switch honest about the stored flag.
+        syncTelegramSwitch();
         if (telegramStatus == null) return;
         String state = Store.telegramListening(this)
                 ? Store.telegramState(this) : "Stopped";
@@ -3135,6 +4011,11 @@ public class MainActivity extends Activity {
         if (syncSwitch != null) syncSwitch.setChecked(Store.providerSync(this));
         botNameBox = null; baseUrlBox = null; modelBox = null;
         allowedChatBox = null;
+        // Stored config wins here (after save/sync/clear): drop any
+        // unsaved typing so the fields show what is actually saved,
+        // including the normalized chat id.
+        pendingBotName = null; pendingBaseUrl = null;
+        pendingModel = null; pendingChatId = null;
         renderPlatformFields();
     }
 
@@ -3228,10 +4109,16 @@ public class MainActivity extends Activity {
                 .show());
     }
 
-    void saveProviderSettings() {
+    boolean saveProviderSettings() {
         String platform = selectedPlatform();
-        String botName = botNameBox == null ? Store.providerBotName(this)
-                : botNameBox.getText().toString().trim();
+        // Fields absent on this platform fall back to unsaved typing
+        // kept across the switch, then to the stored value — saving
+        // from another platform must not silently drop a chat id
+        // typed on the Telegram screen.
+        String botName = botNameBox != null
+                ? botNameBox.getText().toString().trim()
+                : pendingBotName != null ? pendingBotName.trim()
+                : Store.providerBotName(this);
         // An empty secret field keeps the stored secret.
         String apiKey = Store.providerApiKey(this);
         if (apiKeyBox != null
@@ -3243,23 +4130,50 @@ public class MainActivity extends Activity {
             botToken = botTokenBox.getText().toString().trim();
         // No field on this platform (offline/telegram): keep whatever
         // base_url/model was stored for an AI platform.
-        String baseUrl = baseUrlBox == null
-                ? Store.get(this, "provider_base_url", "")
-                : baseUrlBox.getText().toString().trim();
-        String model = modelBox == null
-                ? Store.get(this, "provider_model", "")
-                : modelBox.getText().toString().trim();
-        String chatId = allowedChatBox == null
-                ? Store.providerAllowedChatId(this)
-                : allowedChatBox.getText().toString().trim();
+        String baseUrl = baseUrlBox != null
+                ? baseUrlBox.getText().toString().trim()
+                : pendingBaseUrl != null ? pendingBaseUrl
+                : Store.get(this, "provider_base_url", "");
+        String model = modelBox != null
+                ? modelBox.getText().toString().trim()
+                : pendingModel != null ? pendingModel
+                : Store.get(this, "provider_model", "");
+        String chatId = allowedChatBox != null
+                ? allowedChatBox.getText().toString().trim()
+                : pendingChatId != null ? pendingChatId.trim()
+                : Store.providerAllowedChatId(this);
         boolean sync = syncSwitch != null && syncSwitch.isChecked();
         // Storing the platform default as "empty" keeps defaults dynamic.
         if (baseUrl.equals(Store.defaultBaseUrl(platform))) baseUrl = "";
         if (model.equals(Store.defaultModel(platform))) model = "";
+        String storedPlatform = Store.providerPlatform(this);
+        if (!platform.equals(storedPlatform)
+                && (apiKeyBox == null || apiKeyBox.getText()
+                        .toString().trim().length() == 0)
+                && !(("anthropic".equals(platform)
+                        || "claude".equals(platform))
+                    && ("anthropic".equals(storedPlatform)
+                        || "claude".equals(storedPlatform))))
+            apiKey = "";  // blank field on a switch = no key carried over
+        String telegramBefore = Store.providerPlatform(this) + "|"
+                + Store.providerBotToken(this).hashCode() + "|"
+                + Store.providerAllowedChatId(this) + "|"
+                + (Store.telegramListening(this) ? "1" : "0");
         if (!Store.saveProvider(this, platform, botName, apiKey, botToken,
                 baseUrl, model, chatId, sync)) {
+            // Keep the typed fields exactly as they are for a retry.
             say("الإعدادات ما اتحفظتش — جرّب تاني");
-            return;
+            return false;
+        }
+        String telegramAfter = Store.providerPlatform(this) + "|"
+                + Store.providerBotToken(this).hashCode() + "|"
+                + Store.providerAllowedChatId(this) + "|"
+                + (Store.telegramListening(this) ? "1" : "0");
+        if (!telegramAfter.equals(telegramBefore)) {
+            // Config changed under a running poller: drop the old
+            // long poll / in-flight replies now instead of letting
+            // the old token/chat run on for up to 25 more seconds.
+            PollService.pokeTelegram();
         }
         if (Store.telegramEligible(this)) {
             try { startPollService(); } catch (Exception ignored) { }
@@ -3271,10 +4185,16 @@ public class MainActivity extends Activity {
         if (Store.isAiPlatform(platform) && !Store.hasAiProvider(this))
             missing = " — لسه ناقص: " + Provider.unavailableReason(this);
         else if ("telegram".equals(platform)
-                && (botToken.length() == 0 || chatId.length() == 0))
-            missing = " — لسه ناقص توكن البوت أو رقم شات مسموح صحيح";
+                && !TelegramLogic.validBotToken(
+                        Store.providerBotToken(this)))
+            missing = " — توكن البوت مش صحيح، الاستقبال مش هيشتغل";
+        else if ("telegram".equals(platform)
+                && !TelegramLogic.validChatId(
+                        Store.providerAllowedChatId(this)))
+            missing = " — رقم الشات مش صحيح، الاستقبال مش هيشتغل";
         say("اتحفظت إعدادات المنصة على الموبايل" + missing);
-        if (sync) syncProviderWithPc(false);
+        if (sync && !suppressProviderSync) syncProviderWithPc(false);
+        return true;
     }
 
     /**
@@ -3295,44 +4215,86 @@ public class MainActivity extends Activity {
                 say("اربط الكمبيوتر الأول عشان المزامنة تشتغل");
             return;
         }
+        if (!providerSyncing.compareAndSet(false, true)) {
+            if (announce) say("المزامنة شغالة أصلًا — استنى تخلص");
+            return;
+        }
         if (announce) say("بيزامن إعدادات المنصة مع الكمبيوتر…");
+        final String telegramBefore = Store.providerPlatform(this) + "|"
+                + Store.providerBotToken(this).hashCode() + "|"
+                + Store.providerAllowedChatId(this) + "|"
+                + (Store.telegramListening(this) ? "1" : "0");
         new Thread(() -> {
-            org.json.JSONObject cfg = Store.providerJson(this);
-            org.json.JSONObject body = new org.json.JSONObject();
             try {
-                // Fields at the top level and under "config", so either
-                // shape the PC reads gets the whole config.
-                java.util.Iterator<String> keys = cfg.keys();
-                while (keys.hasNext()) {
-                    String k = keys.next();
-                    body.put(k, cfg.get(k));
-                }
-                body.put("config", cfg);
-                body.put("source", "phone");
-            } catch (Exception ignored) { }
-            Api.R r = Api.post(base, "/api/config/providers/sync",
-                    Store.token(this), Store.device(this), body.toString());
-            boolean applied = false;
-            if (r.ok() && r.body != null) {
+                org.json.JSONObject cfg = Store.providerJson(this);
+                org.json.JSONObject body = new org.json.JSONObject();
                 try {
-                    applied = Store.applyProviderJson(this,
-                            new org.json.JSONObject(r.body));
+                    // Fields at the top level and under "config", so either
+                    // shape the PC reads gets the whole config.
+                    java.util.Iterator<String> keys = cfg.keys();
+                    while (keys.hasNext()) {
+                        String k = keys.next();
+                        body.put(k, cfg.get(k));
+                    }
+                    body.put("config", cfg);
+                    body.put("source", "phone");
+                    body.put("direction", "push");
                 } catch (Exception ignored) { }
-            }
-            Store.addLog(this, "مزامنة المنصة مع الكمبيوتر: " + r.code);
-            final boolean done = r.ok();
-            final boolean pulled = applied;
-            runOnUiThread(() -> {
-                if (done) {
-                    refreshProviderUi();
-                    say(pulled
-                            ? "اتزامنت ✓ — إعدادات الكمبيوتر اتطبقت على الموبايل"
-                            : "اتزامنت ✓ — إعدادات الموبايل وصلت الكمبيوتر");
-                } else if (announce) {
-                    say("المزامنة ما تمتش (" + r.code
-                            + ") — اتأكد إن الكمبيوتر شغال ومربوط");
+                Api.R r = Api.post(base, "/api/config/providers/sync",
+                        Store.token(this), Store.device(this), body.toString());
+                boolean applied = false;
+                String winner = "";
+                boolean secretsIgnored = false;
+                if (r.ok() && r.body != null) {
+                    try {
+                        org.json.JSONObject reply =
+                                new org.json.JSONObject(r.body);
+                        winner = visualStr(reply, "winner");
+                        secretsIgnored = reply.optBoolean(
+                                "secrets_ignored", false);
+                        applied = Store.applyProviderJson(this, reply);
+                    } catch (Exception ignored) { }
                 }
-            });
+                Store.addLog(this, "مزامنة المنصة مع الكمبيوتر: " + r.code);
+                final boolean done = r.ok() && applied;
+                final String win = winner;
+                final boolean ignoredSecrets = secretsIgnored;
+                final int code = r.code;
+                runOnUiThread(() -> {
+                    if (done) {
+                        refreshProviderUi();
+                        // If the winning config changed Telegram's
+                        // platform/token/chat, restart polling on the
+                        // new config at once (old long poll dropped).
+                        String telegramAfter = Store.providerPlatform(this)
+                                + "|" + Store.providerBotToken(this).hashCode()
+                                + "|" + Store.providerAllowedChatId(this)
+                                + "|" + (Store.telegramListening(this)
+                                        ? "1" : "0");
+                        if (!telegramAfter.equals(telegramBefore)) {
+                            PollService.pokeTelegram();
+                            if (Store.telegramEligible(this)) {
+                                try { startPollService(); }
+                                catch (Exception ignored) { }
+                            } else {
+                                stopPollServiceIfIdle();
+                            }
+                        }
+                        say(ignoredSecrets
+                                ? "اتزامنت الإعدادات، بس المفاتيح ما اتبعتتش — شغّل المزامنة من صفحة الكمبيوتر كمان"
+                                : "pc".equals(win)
+                                ? "اتزامنت ✓ — إعدادات الكمبيوتر أحدث واتطبقت على الموبايل"
+                                : "اتزامنت ✓ — إعدادات الموبايل وصلت الكمبيوتر");
+                    } else if (announce) {
+                        say(r.ok()
+                                ? "الكمبيوتر رد بحاجة مش مفهومة — المزامنة ما اتطبقتش"
+                                : "المزامنة ما تمتش (" + code
+                                        + ") — اتأكد إن الكمبيوتر شغال ومربوط");
+                    }
+                });
+            } finally {
+                providerSyncing.set(false);
+            }
         }).start();
     }
 
@@ -3494,17 +4456,37 @@ public class MainActivity extends Activity {
 
         // ---- notification access ----
         LinearLayout notif = card(root);
-        notif.addView(head("أوامر من الشات"));
-        notif.addView(hint("فعّل قراءة الإشعارات، وبعدها أي رسالة شات تبدأ بـ !run تتنفذ لوحدها على الكمبيوتر."));
-        notif.addView(hint("مين بس اللي يقدر يبعت أوامر؟ اكتب اسم الشات أو اسم الشخص زي ما بيظهر في الإشعار. سيبها فاضية وهيتبطّل الأمر خالص."));
-        final EditText fromBox = field("مثال: اسم الشات");
+        notif.addView(head("أوامر واتساب · WhatsApp !run"));
+        notif.addView(hint("فعّل قراءة الإشعارات، وبعدها رسالة واتساب تبدأ بـ !run تتنفذ على الكمبيوتر — بس من الأسماء المسموحة تحت."));
+        notif.addView(hint("المطابقة بالظبط: اكتب اسم الشات أو الشخص زي ما بيظهر في عنوان الإشعار حرفيًا (مش جزء من الاسم). أكتر من اسم: افصل بينهم بفاصلة. سيبها فاضية وهيتبطّل الأمر خالص. إشعارات الجروبات المجمعة بتتجاهل، وكل رسالة بتتنفذ مرة واحدة بس."));
+        final EditText fromBox = field("مثال: اسم الشات بالظبط");
         fromBox.setText(Store.get(this, "notif_from", ""));
         notif.addView(fromBox);
-        Button saveFrom = button("حفظ الاسم", false);
+        final TextView fromStatus = hint("");
+        notif.addView(fromStatus);
+        Runnable renderFromStatus = () -> {
+            String saved = Store.get(this, "notif_from", "").trim();
+            fromStatus.setText(saved.length() == 0
+                    ? "الحالة: مقفول — مفيش أسماء مسموحة"
+                    : "الحالة: شغال للمطابقة بالظبط مع: " + saved);
+        };
+        renderFromStatus.run();
+        Button saveFrom = button("حفظ الأسماء المسموحة", false);
         notif.addView(saveFrom);
         saveFrom.setOnClickListener(v -> {
-            Store.set(this, "notif_from", fromBox.getText().toString().trim());
-            say("اتحفظ");
+            // Normalize: trim each name, drop empties and duplicates.
+            java.util.List<String> names = new java.util.ArrayList<>();
+            for (String part : fromBox.getText().toString().split(",")) {
+                String one = part.trim().replaceAll("\\s+", " ");
+                if (one.length() > 0 && !names.contains(one)) names.add(one);
+            }
+            String saved = String.join(", ", names);
+            Store.setSync(this, "notif_from", saved);
+            fromBox.setText(saved);
+            renderFromStatus.run();
+            say(names.isEmpty()
+                    ? "اتحفظ — أوامر واتساب مقفولة"
+                    : "اتحفظ — المسموح بالظبط: " + saved);
         });
         Button nbtn = button("فتح صلاحية قراءة الإشعارات", false);
         notif.addView(nbtn);
@@ -3707,24 +4689,30 @@ public class MainActivity extends Activity {
 
     // --------------------------------------------------------- running
 
-    /** No once-only limit: the command runs once per chosen agent. */
+    /**
+     * A shell command executes exactly ONCE. Chosen agents are chat
+     * targets; they are not a reason to POST the same /api/exec once
+     * per agent. The first chosen agent is only the attribution label.
+     */
     void run(final String cmd, final TextView out) {
         final String base = Store.base(this);
         if (base.length() == 0) { say("حدد عنوان الكمبيوتر الأول"); return; }
-        addBubble(cmd, true, false);
-        saveChat(cmd, true, false);
+        LinearLayout userRow = addBubble(cmd, true, false);
+        saveChat(cmd, true, false, "أنا");
         List<String> agents = chosenAgents();
-        if (agents.isEmpty()) agents.add("agent");
-        for (String agent : agents) runForAgent(base, cmd, agent);
+        String agent = agents.isEmpty() ? "agent" : agents.get(0);
+        runForAgent(base, cmd, agent, userRow);
     }
 
-    void runForAgent(final String base, final String cmd, final String agent) {
+    void runForAgent(final String base, final String cmd, final String agent,
+                     final LinearLayout userRow) {
         final String who = AGENT_NAMES[indexOf(agent)];
         final LinearLayout outRow = addBubble("بيشتغل…", false, false, who);
         final TextView outBody = bodyOf(outRow);
         new Thread(() -> {
             Api.R r = Api.post(base, "/api/exec", Store.token(this), Store.device(this),
                     "{\"cmd\":\"" + esc(cmd) + "\",\"agent\":\"" + esc(agent) + "\"}");
+            markBubble(userRow, r.code >= 0 ? "sent" : "failed");
             if (r.code == 409 && Api.truthy(r.body, "needs_confirm")) {
                 runOnUiThread(() -> {
                     outBody.setText("الأمر ده محتاج موافقة من صفحة الكمبيوتر — "
@@ -3732,10 +4720,11 @@ public class MainActivity extends Activity {
                     sysLine(who + " · مستني موافقة الكمبيوتر", false);
                 });
                 Store.addLog(this, "NEEDS-CONFIRM [" + agent + "] " + cmd);
-                saveChat("مستني موافقة الكمبيوتر: " + cmd, false, false);
+                saveChat("مستني موافقة الكمبيوتر: " + cmd, false, false, who);
                 return;
             }
             if (!r.ok()) {
+                markBubble(userRow, "failed");
                 String why = Api.s(r.body, "error");
                 final String shownWhy = why.length() == 0
                         ? "الكمبيوتر ما ردش صح" : ar(why);
@@ -3744,7 +4733,7 @@ public class MainActivity extends Activity {
                     sysLine(who + " · مرفوض · مفيش تنفيذ", false);
                 });
                 Store.addLog(this, "DENIED [" + agent + "] " + cmd);
-                saveChat("مرفوض: " + shownWhy, false, false);
+                saveChat("مرفوض: " + shownWhy, false, false, who);
                 return;
             }
             String id = Api.s(r.body, "id");
@@ -3756,9 +4745,10 @@ public class MainActivity extends Activity {
                     outBody.setText(note);
                     outBody.setTypeface(Typeface.DEFAULT);
                 });
-                saveChat(note, false, false);
+                saveChat(note, false, false, who);
                 return;
             }
+            markBubble(userRow, "delivered");
             Store.addLog(this, "$ [" + agent + "] " + cmd);
             int errors = 0;
             long deadline = System.currentTimeMillis() + 10 * 60 * 1000;
@@ -3774,7 +4764,7 @@ public class MainActivity extends Activity {
                             outBody.setText(lost);
                             sysLine(who + " · المتابعة انقطعت", false);
                         });
-                        saveChat(lost, false, false);
+                        saveChat(lost, false, false, who);
                         return;
                     }
                     continue;
@@ -3787,13 +4777,14 @@ public class MainActivity extends Activity {
                     final String ex = Api.s(j.body, "exit");
                     final String done = (o.length() > 0 ? o : "(مفيش مخرجات)")
                             + "\n\n[exit " + (ex.length() == 0 ? "?" : ex) + "]";
+                    markBubble(userRow, "read");
                     runOnUiThread(() -> {
                         outBody.setText(done);
                         outBody.setTypeface(Typeface.MONOSPACE);
                         sysLine(who + " · اتنفذ · exit " + (ex.length() == 0 ? "?" : ex), true);
                     });
                     Store.addLog(this, "  exit [" + agent + "] " + ex);
-                    saveChat(done, false, true);
+                    saveChat(done, false, true, who);
                     refresh();
                     return;
                 }
@@ -3804,7 +4795,7 @@ public class MainActivity extends Activity {
                     outBody.setText(slow);
                     sysLine(who + " · لسه شغال", false);
                 });
-                saveChat(slow, false, false);
+                saveChat(slow, false, false, who);
             }
         }).start();
     }
@@ -4116,7 +5107,7 @@ public class MainActivity extends Activity {
         if (t.contains("SocketTimeoutException")) t = "الكمبيوتر مش بيرد — اتأكد إن البرنامج شغال";
         if (t.contains("ConnectionReset") || t.contains("BrokenPipe")) t = "الاتصال اتقطع — جرّب تاني";
         if (t.contains("ConnectException") || t.contains("refused"))
-            t = "مش لاقي البرنامج على الكمبيوتر — شغّله وشغّل ALLOW-FIREWALL.bat كمسؤول";
+            t = "مش لاقي البرنامج على الكمبيوتر — شغّله وشغّل firewall.bat كمسؤول";
         if (t.contains("UnknownHost")) t = "العنوان غلط — راجع عنوان الكمبيوتر";
         if (t.contains("this command needs a yes")) t = "الأمر ده محتاج موافقة من صفحة الكمبيوتر";
         if (t.contains("the PC refused")) t = "الكمبيوتر رفض الأمر";
@@ -4199,7 +5190,7 @@ public class MainActivity extends Activity {
             String h = Store.get(this, "mem_host_tether", "");
             hostBox.setText(h);
             connHint.setText("USB تِثرنج: شغّل مشاركة الاتصال عبر USB. لو مش لاقيه، خلّي شبكة "
-                    + "كارت التِثرنج على Private في ويندوز وشغّل ALLOW-FIREWALL.bat كمسؤول.");
+                    + "كارت التِثرنج على Private في ويندوز وشغّل firewall.bat كمسؤول.");
         } else if ("adb".equals(mode)) {
             askForUsb();
             useHost("127.0.0.1");
@@ -4215,7 +5206,7 @@ public class MainActivity extends Activity {
         } else {
             String h = Store.get(this, "mem_host_net", "");
             hostBox.setText(h);
-            connHint.setText("واي فاي: نفس الراوتر. لو مالقاش، شغّل ALLOW-FIREWALL.bat كمسؤول على الكمبيوتر.");
+            connHint.setText("واي فاي: نفس الراوتر. لو مالقاش، شغّل firewall.bat كمسؤول على الكمبيوتر.");
         }
         if (!"adb".equals(mode) && "8790".equals(portBox.getText().toString().trim())) {
             portBox.setText("8787");
@@ -4242,10 +5233,22 @@ public class MainActivity extends Activity {
         discoverBtn.setEnabled(false);
         show(status, "بيدوّر على الكمبيوتر…");
         new Thread(() -> {
-            String hit = findOnce();
-            scanAsking.set(false);
-            String why = (hit == null && "adb".equals(Store.get(MainActivity.this, "conn_mode", "net")))
-                    ? usbWhy() : "";
+            String found = null;
+            String whyText = "";
+            try {
+                found = findOnce();
+                whyText = (found == null && "adb".equals(Store.get(MainActivity.this, "conn_mode", "net")))
+                        ? usbWhy() : "";
+            } catch (Throwable ignored) {
+                // found/whyText keep whatever was established before the throw.
+            } finally {
+                scanAsking.set(false);
+                runOnUiThread(() -> {
+                    if (discoverBtn != null) discoverBtn.setEnabled(true);
+                });
+            }
+            final String hit = found;
+            final String why = whyText;
             runOnUiThread(() -> {
                 discoverBtn.setEnabled(true);
                 if (hit != null) {
@@ -4374,11 +5377,17 @@ public class MainActivity extends Activity {
                         if (bmp != null && screenOn && screenGen == myGen) {
                             got = true;
                             lastWhy = "";
+                            final android.graphics.Bitmap prevBmp =
+                                    lastScreenBmp;
                             lastScreenBmp = bmp;
                             if (screenRec.isRunning()) screenRec.frame(bmp);
                             runOnUiThread(() -> {
                                 if (screenNote != null) screenNote.setVisibility(View.GONE);
                                 screenView.setImageBitmap(bmp);
+                                if (prevBmp != null && prevBmp != bmp
+                                        && !screenRec.isRunning()
+                                        && !prevBmp.isRecycled())
+                                    prevBmp.recycle();
                             });
                         }
                     } catch (Throwable ignored) { }
@@ -4641,7 +5650,7 @@ public class MainActivity extends Activity {
         String p = h == null ? "" : h.trim();
         boolean tunnel = p.equals("127.0.0.1") || p.equals("localhost") || p.equals("::1");
         if (!tunnel && connHint != null) {
-            connHint.setText("واي فاي: نفس الراوتر. لو مالقاش، شغّل ALLOW-FIREWALL.bat كمسؤول على الكمبيوتر.");
+            connHint.setText("واي فاي: نفس الراوتر. لو مالقاش، شغّل firewall.bat كمسؤول على الكمبيوتر.");
             paintModes();
         }
     }
@@ -4701,8 +5710,13 @@ public class MainActivity extends Activity {
                 Executors.newFixedThreadPool(32);
         try {
             for (int i = 1; i < 255; i++) {
+                if (hit.get() != null) break;
                 final String ip = head + i;
                 if (ip.equals(my)) continue;
+                // Workers must never shutdownNow() the pool while this
+                // thread is still submitting: the next execute() would
+                // throw RejectedExecutionException and wedge the scan.
+                // Queued probes re-check hit first, so they drain fast.
                 pool.execute(() -> {
                     if (hit.get() == null && looksAlive(ip))
                         hit.compareAndSet(null, ip);
@@ -4713,6 +5727,8 @@ public class MainActivity extends Activity {
             pool.awaitTermination(9, java.util.concurrent.TimeUnit.SECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            // Pool already shutting down: keep whatever hit was found.
         } finally {
             pool.shutdownNow();
         }
@@ -4832,7 +5848,13 @@ public class MainActivity extends Activity {
                 catch (Exception ignored) { }
                 if (pid.length() == 0 || !base.equals(pidBase)
                         || System.currentTimeMillis() - pidAt > 3 * 60 * 1000) {
-                    String body = "{\"name\":\"" + Board.esc(Store.device(this)) + "\"}";
+                    String idem = Store.get(this, "pair_pending_key", "");
+                    if (idem.length() == 0) {
+                        idem = "pair-" + java.util.UUID.randomUUID().toString();
+                        Store.setSync(this, "pair_pending_key", idem);
+                    }
+                    String body = "{\"name\":\"" + Board.esc(Store.device(this))
+                            + "\",\"idempotency_key\":\"" + Board.esc(idem) + "\"}";
                     Api.R r = Api.post(base, "/api/pair/start", "", Store.device(this), body);
                     pid = Api.s(r.body, "pair_id");
                     if (!r.ok() || pid.length() == 0) {
@@ -4856,6 +5878,7 @@ public class MainActivity extends Activity {
                     if (!p.ok()) {
                         if (p.code == 404 || p.code == 410) {
                             Store.setSync(this, "pair_pending_id", "");
+                        Store.setSync(this, "pair_pending_key", "");
                             break;
                         }
                         if (++errors >= 10) break;
@@ -4872,6 +5895,7 @@ public class MainActivity extends Activity {
                         }
                         Store.setSync(this, "token", tok);
                         Store.setSync(this, "pair_pending_id", "");
+                        Store.setSync(this, "pair_pending_key", "");
                         Store.addLog(this, "اتربط بالكمبيوتر " + base);
                         runOnUiThread(() -> { say("تم الربط ✓"); refresh(); });
                         return;
@@ -4879,6 +5903,7 @@ public class MainActivity extends Activity {
                     if ("denied".equals(st) || "expired".equals(st)
                             || "cancelled".equals(st)) {
                         Store.setSync(this, "pair_pending_id", "");
+                        Store.setSync(this, "pair_pending_key", "");
                         runOnUiThread(() -> show(status,
                                 "denied".equals(st)
                                         ? "الطلب اترفض من الكمبيوتر"

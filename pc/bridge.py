@@ -51,7 +51,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP_NAME = "Bridge Control"
 APP_ID = "BridgeControl"
-VERSION = "1.74.0"
+VERSION = "1.75.6"
 if "--version" in sys.argv:
     print(VERSION)
     raise SystemExit(0)
@@ -101,8 +101,11 @@ APPROVE_TTL = _env_int("BRIDGE_APPROVE_TTL", 180, 30, 3600)
 DELIVERED_GRACE = _env_int("BRIDGE_DELIVERED_GRACE", 600, 60, 86400)
 APPROVALS = {}           # request id -> the command waiting for a yes on the PC
 
+# Only real cmd.exe listing heads may run without a card. ls/pwd/gci are
+# PowerShell aliases, not cmd builtins: under cmd they resolve to whatever
+# executable of that name sits in the folder or on PATH, so they ask first.
 ALLOW = re.compile(r"""(?ix)^\s*(?:
-    dir|ls|tree|where|pwd|cd|gci|get-childitem
+    dir|tree|where|cd
 )\b""")
 
 CONTENT_READ = re.compile(r"""(?ix)^\s*(?:
@@ -128,8 +131,8 @@ ESCALATE = re.compile(r"""(?ix)(?:
 
 FORBID = re.compile(r"""(?ix)(?:
     \\\\                       # a share off this machine
-  | --output | --pre | ipconfig[^\n]*[/-](release|renew)     # writers hidden in read tools
-  | -D\b | ipconfig\s+/(release|renew|registerdns)
+  | --output | --pre | ipconfig[^\n]*[/-](release|renew|registerdns|flushdns|setclassid)
+  | -D\b | ipconfig\s+[/-](release|renew|registerdns|flushdns|setclassid)
   | [\x00-\x1f]                 # control characters and newlines
   | && | \|\| | [;|&<>]
 )""")
@@ -152,47 +155,95 @@ SECRET_TAILS = (".pem", ".pfx", ".p12", ".kdbx", ".env", ".key", ".ppk",
                 ".jks", ".ovpn", ".keystore")
 
 
+DEVICE_NAMES = {"con", "prn", "aux", "nul", "clock$"} | \
+    {"com%d" % n for n in range(1, 10)} | {"lpt%d" % n for n in range(1, 10)}
+
+
 def is_secret_path(path):
-    """Compare each folder and file name, not the whole string."""
+    """Compare each folder and file name, not the whole string.
+
+    An NTFS alternate-data-stream suffix (``credentials::$DATA``,
+    ``state.json:hidden``) is judged by the file it hangs off, and a DOS
+    device name (CON/AUX/NUL/COM1...) counts as secret so a read can
+    never be aimed at a device instead of a file."""
     parts = [p for p in re.split(r"[\\/]+", (path or "").lower()) if p]
     for i, raw in enumerate(parts):
         part = raw.strip(" .")
-        if not part:
+        # strip an ADS suffix; a lone drive letter ("c:") is not one
+        base = part.split(":", 1)[0].strip(" .") \
+            if ":" in part and not re.match(r"^[a-z]:$", part) else part
+        if not base:
             continue
-        if part in SECRET_NAMES or raw in SECRET_NAMES:
+        if base in SECRET_NAMES or part in SECRET_NAMES or raw in SECRET_NAMES:
             return True
-        if raw.startswith(SECRET_PREFIXES) or part.startswith(SECRET_PREFIXES):
+        if raw.startswith(SECRET_PREFIXES) or base.startswith(SECRET_PREFIXES):
             return True
-        if part.endswith(SECRET_TAILS):
+        if base.endswith(SECRET_TAILS):
             return True
-        if re.match(r"^(state\.json|audit\.log|errors\.log|providers\.json)(\.[a-z0-9]+)*$", part):
+        if re.match(r"^(state\.json|audit\.log|errors\.log|providers\.json)(\.[a-z0-9]+)*$", base):
             return True
         if i == len(parts) - 1:
-            for word in re.split(r"[._\-\s()\[\]]+", part):
+            if base.split(".", 1)[0] in DEVICE_NAMES:
+                return True
+            for word in re.split(r"[._\-\s()\[\]:]+", base):
                 if word and word in SECRET_WORDS:
                     return True
     return False
 
 
-def read_roots():
-    """Only the configured folders are readable without a yes."""
-    STATE["clients"] = [c for c in STATE["clients"]
-                         if isinstance(c.get("id"), str)
-                         and isinstance(c.get("name"), str)]
+def _sanitize_clients():
+    """Persisted client rows, coerced to the types every route assumes.
+
+    A hand-edited/corrupt state.json must not crash sorting, token compare
+    or limit checks, and a revoked row must not keep a usable token hash.
+    Idempotent; safe to call from load_state() and read_roots()."""
+    rows = STATE.get("clients")
+    STATE["clients"] = [c for c in rows if isinstance(c, dict)
+                        and isinstance(c.get("id"), str)
+                        and isinstance(c.get("name"), str)] \
+        if isinstance(rows, list) else []
     for c in STATE["clients"]:
         if not isinstance(c.get("token_sha"), str):
             c["token_sha"] = ""
-        if c.get("mode") not in MODES:
+        if c.get("revoked"):
+            c["revoked"] = True
+            c["token_sha"] = ""
+        else:
+            c["revoked"] = False
+        if c.get("mode") not in ("full", "read", "custom"):
             c["mode"] = "full"
+        for field in ("created", "last_seen", "last_ip", "note"):
+            if c.get(field) is not None and not isinstance(c.get(field), str):
+                c[field] = None if field in ("last_seen", "last_ip") else ""
         if not isinstance(c.get("limits"), dict):
             c["limits"] = {}
-    STATE["cmds"] = [c for c in STATE["cmds"]
-                      if isinstance(c.get("cmd"), str)
-                      and isinstance(c.get("name"), str)]
-    STATE["schedule"] = [c for c in STATE["schedule"]
-                          if isinstance(c.get("cmd"), str)
-                          and isinstance(c.get("at"), str)]
+        limits = c["limits"]
+        try:
+            limits["max_timeout"] = max(
+                1, min(int(limits.get("max_timeout") or MAX_TIMEOUT),
+                       MAX_TIMEOUT))
+        except (TypeError, ValueError):
+            limits["max_timeout"] = MAX_TIMEOUT
+        allow = limits.get("allow_cwd")
+        limits["allow_cwd"] = [x for x in allow if isinstance(x, str)] \
+            if isinstance(allow, list) else []
+        for field in ("block_destructive", "can_kill_jobs", "can_pull_stop"):
+            if field in limits:
+                limits[field] = limits[field] is True
+    for key, fields in (("cmds", ("cmd", "name")),
+                        ("schedule", ("cmd", "at"))):
+        rows = STATE.get(key)
+        STATE[key] = [c for c in rows if isinstance(c, dict)
+                      and all(isinstance(c.get(f), str) for f in fields)] \
+            if isinstance(rows, list) else []
+
+
+def read_roots():
+    """Only the configured folders are readable without a yes."""
+    _sanitize_clients()
     roots = STATE.get("read_roots") or []
+    roots = [r for r in roots if isinstance(r, str) and r] \
+        if isinstance(roots, list) else []
     if not roots:
         home = os.path.expanduser("~")
         roots = [os.path.join(home, "Desktop"), os.path.join(home, "Documents"),
@@ -219,7 +270,7 @@ PURE = re.compile(r"(?i)^\s*(" + "|".join(PURE_ARGS) + r")\b")
 
 def _is_ip(tok):
     if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", tok):
-        return True
+        return all(0 <= int(o) <= 255 for o in tok.split("."))
     return bool(re.match(r"^[0-9a-f]{0,4}(:[0-9a-f]{0,4}){2,}$", tok, re.I))
 
 
@@ -234,7 +285,13 @@ def pure_ok(cmd):
     if head not in PURE_ARGS:
         return False                  # tasklist/s is not tasklist
     allowed = PURE_ARGS.get(head)
+    skip_value = False                # the number after ping -n / tracert -h
     for tok in words[1:]:
+        if skip_value:
+            skip_value = False
+            if not re.match(r"^\d+$", tok) or int(tok) > 10000:
+                return False
+            continue
         if tok.startswith("-") or tok.startswith("/"):
             if allowed is None:       # echo takes any words
                 continue
@@ -246,22 +303,36 @@ def pure_ok(cmd):
             if head in ("date", "time") and name.lower() in ("/t", "-t") \
                     and len(words) > 2:
                 return False          # /t takes no value at all
+            if head in ("ping", "tracert") and ":" not in tok and "=" not in tok \
+                    and name.lower() in ("-n", "-w", "-c", "-i", "-h"):
+                skip_value = True
         else:
             if head in ("ping", "nslookup", "tracert"):
-                if "." in tok and not _is_ip(tok):
-                    return False      # a name outside the house
+                # an IP (or localhost) only: even a single-label name can
+                # resolve off the machine through a DNS search suffix/mDNS
+                if tok.lower() != "localhost" and not _is_ip(tok):
+                    return False
             if head == "nvidia-smi":
                 return False          # dmon, pmon and friends are not reads
             if head in ("date", "time"):
                 return False          # setting the clock is not a read
     if head == "ping":                # a long count is a loop, not a look
         for i, tok in enumerate(words[1:]):
-            if tok.lower() in ("-n", "-c", "-i") and i + 2 < len(words):
+            m = re.match(r"^-(?:n|c|i)[:=](.+)$", tok, re.I)
+            if m:
                 try:
-                    if int(words[i + 2]) > 20:
+                    if int(m.group(1)) > 20 or int(m.group(1)) < 0:
                         return False
-                except (ValueError, IndexError):
-                    pass
+                except ValueError:
+                    return False      # a non-integer count is not a look
+            elif tok.lower() in ("-n", "-c", "-i"):
+                if i + 2 >= len(words):
+                    return False
+                try:
+                    if int(words[i + 2]) > 20 or int(words[i + 2]) < 0:
+                        return False
+                except ValueError:
+                    return False
     return True
 
 
@@ -269,12 +340,31 @@ def _roots():
     return [os.path.realpath(r) for r in read_roots()]
 
 
+def _norm_path(path):
+    """Normpath with one separator, so C:\\ and C:/ compare the same.
+
+    A drive root keeps its trailing slash (normpath("C:/") == "C:/"),
+    which is exactly the case a prefix+sep test got wrong."""
+    text = str(path or "").replace("\\", "/")
+    return os.path.normpath(text).replace("\\", "/").lower()
+
+
 def _inside(path, roots):
-    p = os.path.realpath(path).lower()
+    # On Windows realpath resolves links; off Windows a drive path is
+    # judged lexically (realpath would prepend the cwd to "C:/...").
+    def _resolved(value):
+        text = str(value or "")
+        if not IS_WINDOWS and re.match(r"^[A-Za-z]:", text):
+            return _norm_path(text)
+        return _norm_path(os.path.realpath(text))
+    p = _resolved(path)
     for r in roots:
-        rl = r.lower()
-        if p == rl or p.startswith(rl + os.sep) or p.startswith(rl + "/"):
-            return True
+        rl = _resolved(r)
+        try:
+            if os.path.commonpath([p, rl]) == rl:
+                return True
+        except ValueError:
+            continue          # different drives: not inside
     return False
 
 
@@ -282,17 +372,28 @@ PATH_SWITCHES = {"/d", "/f", "/g", "/o", "-f", "-o", "--file", "--output",
                  "--outfile", "--out", "-path"}
 
 SWITCHES = set("""b s a o t all w q p d ad f l r c i v x k y n e g h j m u
-recursive force noprompt tw subdirs on od oe og list wait timeout ?""".split())
+recursive force noprompt tw subdirs on od oe og list wait timeout ?
+svc nh user groups priv fo displaydns""".split())
 
 
 def _switch(tok):
-    """A switch is /b, /all, -uu. Anything else that starts with / is a path."""
-    if tok.startswith("-") and len(tok) > 1:
-        return True
-    if tok.startswith("/") and "/" not in tok[1:]:
-        name = tok[1:].split(":")[0].lower()
+    """A switch is /b, /all, -uu, /o:n. Anything else starting / or - is a path.
+
+    In particular "-../../secret" and "/etc/passwd" are paths, not switches:
+    a switch name is letters/? only, and a :/= value carries no slash,
+    backslash or ".." (a value that does is judged as a path by callers)."""
+    m = re.match(r"^(?:--?|/)([A-Za-z?][A-Za-z0-9_-]*)"
+                 r"(?:[:=]([^/\\]*))?$", tok or "")
+    if not m:
+        return False
+    if m.group(2) is not None and ".." in m.group(2):
+        return False
+    name = m.group(1).lower()
+    if tok.startswith("/"):
         return name in SWITCHES
-    return False
+    return name in SWITCHES or len(name) <= 3 or name in (
+        "path", "literalpath", "recurse", "force", "name", "filter",
+        "include", "exclude", "depth", "file", "directory")
 
 
 def _quotes_ok(cmd):
@@ -336,6 +437,78 @@ def _tokens(cmd):
     return out
 
 
+CMD_BUILTINS = {"dir", "cd", "chdir", "echo", "type", "ver", "date",
+                "time", "vol", "cls", "rem"}
+EXEC_EXTS = (".com", ".exe", ".bat", ".cmd", ".vbs", ".vbe", ".js",
+             ".jse", ".wsf", ".wsh", ".msc", ".scr", ".pif")
+
+
+def _head_word(cmd):
+    """The command head as cmd.exe would take it, lowercased, or ""."""
+    toks = _tokens(cmd or "")
+    if not toks:
+        return ""
+    head = toks[0].strip().strip('"').lower()
+    if re.match(r"^cd([\\/]|\.\.)", head):
+        return "cd"                       # cd.. / cd\path are still cd
+    head = re.split(r"[/\\]", head)[0] if "/" in head[1:] else head
+    return head
+
+
+def _cwd_shadow(cmd, cwd=""):
+    """True when a planted executable in the folder shadows the head.
+
+    cmd.exe searches the current folder before PATH, so a bare ``tree``,
+    ``findstr`` or ``ipconfig`` in a folder holding ``tree.exe`` runs
+    that file, not the system tool. Builtins cannot be shadowed. The
+    folder judged is the one the command will run in: cwd when given,
+    else the first existing read root (what admit() resolves to)."""
+    head = _head_word(cmd)
+    stem = head.rsplit(".", 1)[0] if "." in head else head
+    if not stem or stem in CMD_BUILTINS or not re.match(r"^[a-z0-9_-]+$", stem):
+        return False
+    folder = cwd or ""
+    if not folder:
+        for root in _roots():
+            if os.path.isdir(root):
+                folder = root
+                break
+    if not folder or not os.path.isdir(folder):
+        return False
+    try:
+        names = os.listdir(folder)
+    except Exception:
+        return True                   # cannot look: do not assume clean
+    for name in names:
+        low = name.lower()
+        if low == stem or (low.startswith(stem + ".")
+                           and low[len(stem):] in EXEC_EXTS):
+            return True
+    return False
+
+
+def _recursive_listing_ok(path, cap=5000):
+    """A recursive listing may not walk through a link or a secret name.
+
+    dir /s, tree and Get-ChildItem -Recurse follow junctions/symlinks
+    out of the read roots and print the names inside secret folders.
+    The walk is capped; past the cap the answer is no, not a guess."""
+    seen = 0
+    is_junction = getattr(os.path, "isjunction", lambda p: False)
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+        for name in dirnames + filenames:
+            seen += 1
+            if seen > cap:
+                return False
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full) or is_junction(full):
+                return False
+            rel = os.path.relpath(full, path)
+            if is_secret_path(rel):
+                return False
+    return True
+
+
 def read_paths_ok(cmd, cwd=""):
     """Every word is expanded, joined to the folder, and resolved for real."""
     roots = _roots()
@@ -348,14 +521,21 @@ def read_paths_ok(cmd, cwd=""):
         base = roots[0]
     if not _quotes_ok(cmd or ""):
         return False                      # cmd would strip them somewhere else
-    for t in _tokens(cmd or ""):
+    head = _head_word(cmd)
+    recursive = head == "tree"            # tree always walks the subtree
+    targets = []
+    for index, t in enumerate(_tokens(cmd or "")):
         if not t:
             continue
+        if index == 0 and head == "cd" and len(t) > 2:
+            t = t[2:] or "."              # cd.. / cd\path: judge the suffix
         if any(ch in t for ch in '^!"\'`,%=;'):
             return False                  # cmd would rewrite it behind our back
         if "'" in t:
             return False                  # cmd splits on the space anyway
         if t[0] in "/-":
+            if re.match(r"(?i)^/s$", t):
+                recursive = True          # dir /s walks the subtree too
             m = re.match(r"^(/[a-z]|--?[a-z]+)[:=](.+)$", t, re.I)
             if m:
                 value = m.group(2)
@@ -367,15 +547,26 @@ def read_paths_ok(cmd, cwd=""):
                 continue
         if "*" in t or "?" in t or "~" in t:
             return False
+        if ":" in t and not re.match(r"^[A-Za-z]:[\\/]", t):
+            return False                  # ADS, drive-relative, provider drive
         if os.path.isabs(t) or (len(t) > 1 and t[1] == ":"):
             p = t
         else:
             p = os.path.join(base, t)
         real = os.path.realpath(p)
-        if is_secret_path(real):
+        if is_secret_path(t) or is_secret_path(real):
             return False
         if not _inside(real, roots):
             return False
+        if index:
+            targets.append(real)
+    if recursive:
+        walk = [t for t in targets if os.path.isdir(t)] or [base]
+        if any(not os.path.isdir(t) for t in targets):
+            walk = [base]                 # dir /s file searches below base
+        for folder in walk:
+            if not _recursive_listing_ok(folder):
+                return False
     return True
 
 
@@ -412,11 +603,19 @@ def needs_approval(cmd, cwd=""):
         return True
     if CONTENT_READ.match(c):
         return True                       # printing a file is never a listing
+    if _cwd_shadow(c, cwd):
+        return True                       # a planted exe shadows the tool
     if PURE.match(c):
         if re.search(r"[%^!`\"]", c):
             return True               # a variable or a rewrite still asks
         return not pure_ok(c)
     if ALLOW.match(c) is None:
+        return True
+    # the head must be the plain word (dir, tree/f, cd..), never dir.exe,
+    # dir.com or dir. resolving to a file in the folder
+    first = (_tokens(c) or [""])[0].lower()
+    if not re.match(r"(?i)^(dir|tree|where)(/[a-z?](:[^/\s]*)?)?$"
+                    r"|^cd([\\/].*|\.\.)?$", first):
         return True
     return not read_paths_ok(c, cwd)
 
@@ -512,11 +711,63 @@ def admit(cmd, cwd, timeout, client, via="", meta=None, allow_new=True, given=""
 
 SCREEN = {"on": False, "since": 0.0, "until": 0.0, "by": "", "by_id": "",
           "control": False, "frames": 0, "last_frame": 0.0, "origin": [0, 0],
-          "size": [0, 0]}
+          "size": [0, 0], "generation": 0}
 SCREEN_LOCK = threading.Lock()
+def _screen_on():
+    with SCREEN_LOCK: return bool(SCREEN["on"])
+def _screen_control():
+    with SCREEN_LOCK: return bool(SCREEN["control"])
+def _screen_on_control():
+    with SCREEN_LOCK: return bool(SCREEN["on"] and SCREEN["control"])
+def _screen_by_id():
+    with SCREEN_LOCK: return SCREEN["by_id"]
+def _screen_geometry():
+    with SCREEN_LOCK:
+        return (list(SCREEN.get("size") or (0, 0)),
+                list(SCREEN.get("origin") or (0, 0)))
+def _screen_snapshot():
+    with SCREEN_LOCK:
+        return {"on": bool(SCREEN["on"]), "control": bool(SCREEN["control"]),
+                "by_id": SCREEN["by_id"],
+                "generation": int(SCREEN.get("generation") or 0)}
+def _screen_still(snapshot, owner_id=None, need_control=False):
+    """Revalidate a screen session immediately before capture/input/return."""
+    if not snapshot or not snapshot.get("on"):
+        return False
+    with SCREEN_LOCK:
+        if not SCREEN["on"]:
+            return False
+        if int(SCREEN.get("generation") or 0) != snapshot.get("generation"):
+            return False
+        if owner_id is not None and SCREEN["by_id"] != owner_id:
+            return False
+        if need_control and not SCREEN["control"]:
+            return False
+        return True
+def _screen_public():
+    with SCREEN_LOCK:
+        return {"on": SCREEN["on"], "by": SCREEN["by"],
+                "last_frame_age": (int(time.time() - SCREEN["last_frame"])
+                                   if SCREEN["last_frame"] else -1),
+                "by_id": SCREEN["by_id"], "control": SCREEN["control"],
+                "frames": SCREEN["frames"],
+                "until": int(SCREEN["until"]) if SCREEN["on"] else 0,
+                "left": max(0, int(SCREEN["until"] - time.time()))
+                        if SCREEN["on"] else 0}
 SCREEN_ASKS = {}      # client id -> {"name":..., "at":...}: "please open the screen for me"
 WIFI_ASKS = {}        # ask id -> {"client":..., "name":..., "at":..., "state":..., "host":..., "port":..., "note":...}
 WIFI_LOCK = threading.Lock()
+WIFI_ASK_TTL = 900.0          # waiting or answered, an ask dies after this
+WIFI_MAX_PER_CLIENT = 3       # waiting asks one client may hold
+WIFI_MAX_TOTAL = 20           # waiting asks in all
+
+
+def _wifi_prune_locked(now=None):
+    """Drop expired wifi asks. Caller holds WIFI_LOCK."""
+    now = time.time() if now is None else now
+    for key in [k for k, v in WIFI_ASKS.items()
+                if now - v.get("at", 0) > WIFI_ASK_TTL]:
+        WIFI_ASKS.pop(key, None)
 SHOT_LOCK = threading.Lock()
 SHOT_SEQ = [0]
 LAST_INPUT = [0.0]   # last remote mouse/keyboard injection; approvals must be hands-on
@@ -615,15 +866,26 @@ INPUT_CS = (
     "a[0].type=1;a[0].U.ki.wVk=vk;a[0].U.ki.wScan=scan;a[0].U.ki.dwFlags=flags;"
     "return SendInput(1,a,Marshal.SizeOf(typeof(INPUT)))==1;}"
     "public static bool MouseAt(int x,int y,uint flags,int data){"
-    "if(BridgeWin.OnOwnWindow(x,y))return false;BridgeMouse.SetCursorPos(x,y);"
+    # a button release (4=left up, 16=right up, 64=middle up) always
+    # goes through, even over our own window, or a drag ending there
+    # leaves the physical button stuck down
+    "bool up=(flags&4)!=0||(flags&16)!=0||(flags&64)!=0;"
+    "if(!up&&BridgeWin.OnOwnWindow(x,y))return false;"
+    "BridgeMouse.SetCursorPos(x,y);"
     "BridgeMouse.mouse_event(flags,0,0,data,IntPtr.Zero);return true;}"
     "public static bool MoveTo(int x,int y){if(BridgeWin.OnOwnWindow(x,y))return false;"
     "return BridgeMouse.SetCursorPos(x,y);}"
+    "static bool Ext(int k){return k==37||k==38||k==39||k==40||k==36||k==35||k==45||k==46||k==33||k==34||k==91||k==92;}"
     "public static bool KeyCombo(int[] keys){if(BridgeWin.ForegroundOwn())return false;"
-    "foreach(int k in keys)keybd_event((byte)k,0,0,IntPtr.Zero);"
-    "for(int i=keys.Length-1;i>=0;i--)keybd_event((byte)keys[i],0,2,IntPtr.Zero);return true;}"
+    "System.Collections.Generic.List<int> down=new System.Collections.Generic.List<int>();bool ok=true;"
+    "try{foreach(int k in keys){if(!SendKey((ushort)k,0,Ext(k)?1u:0u)){ok=false;break;}down.Add(k);}}"
+    "finally{for(int i=down.Count-1;i>=0;i--)SendKey((ushort)down[i],0,Ext(down[i])?3u:2u);}return ok;}"
     "public static bool TypeText(string text){if(BridgeWin.ForegroundOwn())return false;"
-    "foreach(char c in text){if(c=='\r')continue;"
+    "for(int i=0;i<text.Length;i++){"
+    "if(i%32==31&&BridgeWin.ForegroundOwn())return false;"
+    "char c=text[i];if(c=='\r')continue;"
+    "if(char.IsHighSurrogate(c)&&i+1<text.Length&&char.IsLowSurrogate(text[i+1])){"
+    "if(!SendKey(0,(ushort)c,4)||!SendKey(0,(ushort)text[i+1],4)||!SendKey(0,(ushort)c,6)||!SendKey(0,(ushort)text[i+1],6))return false;i++;continue;}"
     "if(c=='\n'){if(!SendKey(13,0,0)||!SendKey(13,0,2))return false;continue;}"
     "if(c=='\t'){if(!SendKey(9,0,0)||!SendKey(9,0,2))return false;continue;}"
     "if(!SendKey(0,(ushort)c,4)||!SendKey(0,(ushort)c,6))return false;}return true;}}"
@@ -736,8 +998,9 @@ def screen_shot(owner=True):
             wh, _, off = info.partition("@")
             w, h = [int(v) for v in wh.lower().split("x")]
             left, top = [int(v) for v in off.split(",")]
-            SCREEN["size"] = [w, h]
-            SCREEN["origin"] = [left, top]
+            with SCREEN_LOCK:
+                SCREEN["size"] = [w, h]
+                SCREEN["origin"] = [left, top]
         except Exception:
             pass
         if owner:
@@ -782,6 +1045,7 @@ class InputHelper:
         self.done = {}
         self.stray = []
         self.reader = None
+        self.dead = True              # no helper process answering yet
 
     def _drain(self, proc):
         try:
@@ -804,6 +1068,13 @@ class InputHelper:
                     self.cond.notify_all()
         except Exception:
             pass
+        finally:
+            # EOF: wake a waiting call at once instead of leaving it
+            # parked until its full timeout after stop() killed us
+            with self.cond:
+                if self.proc is proc:
+                    self.dead = True
+                self.cond.notify_all()
 
     def _start(self):
         ps = shutil.which("powershell") or shutil.which("powershell.exe") or "powershell"
@@ -811,6 +1082,7 @@ class InputHelper:
             [ps, "-NoProfile", "-NonInteractive", "-Command", "-"],
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE, text=True, bufsize=1)
+        self.dead = False
         self.reader = threading.Thread(target=self._drain, args=(self.proc,), daemon=True)
         self.reader.start()
         self._write(INPUT_PS)
@@ -825,9 +1097,18 @@ class InputHelper:
         A PowerShell/C# result of $false is a refusal (for example input
         aimed at Bridge Control's own window), not a success.
         """
+        if SHUTTING_DOWN.is_set():
+            return False, "bridge is stopping"
         with self.lock:
+            if SHUTTING_DOWN.is_set():
+                return False, "bridge is stopping"
             if self.proc is None or self.proc.poll() is not None:
-                self._start()
+                try:
+                    self._start()
+                except Exception as exc:
+                    self.proc = None
+                    self.dead = True
+                    return False, "input helper failed to start: %s" % exc
                 wait = max(wait, INPUT_FIRST_WAIT)
             self.seq += 1
             num = self.seq
@@ -855,7 +1136,7 @@ class InputHelper:
                 return False, "input helper failed: %s" % exc
             end = time.time() + wait
             with self.cond:
-                while num not in self.done:
+                while num not in self.done and not self.dead:
                     left = end - time.time()
                     if left <= 0:
                         break
@@ -877,7 +1158,21 @@ class InputHelper:
                          wait=INPUT_FIRST_WAIT, return_result=True)
 
     def stop(self):
-        with self.lock:
+        proc = self.proc
+        if proc is not None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        with self.cond:
+            self.dead = True
+            self.cond.notify_all()    # a waiting call returns now
+        if not self.lock.acquire(timeout=0.2):
+            # a call is still unwinding; it holds the lock, sees dead,
+            # and the next call starts a fresh helper (proc is None)
+            self.proc = None
+            return
+        try:
             if self.proc is not None:
                 try:
                     self.proc.stdin.write("exit\n")
@@ -892,6 +1187,8 @@ class InputHelper:
             with self.cond:
                 del self.stray[:]
                 self.done.clear()
+        finally:
+            self.lock.release()
 
 
 INPUT_HELPER = InputHelper()
@@ -954,12 +1251,18 @@ VISUAL_DESTRUCTIVE_WORDS = (
     "إعادة التشغيل", "اعادة التشغيل", "إيقاف الجهاز",
 )
 VISUAL_DESTRUCTIVE_HOTKEYS = {
-    ("alt", "f4"), ("ctrl", "w"), ("ctrl", "q"), ("shift", "delete"),
-    ("ctrl", "shift", "delete"), ("win", "l"),
+    frozenset(("alt", "f4")), frozenset(("ctrl", "w")),
+    frozenset(("ctrl", "q")), frozenset(("shift", "delete")),
+    frozenset(("ctrl", "shift", "delete")), frozenset(("win", "l")),
+    # paste/cut inject or remove content the screenshot cannot vouch for
+    frozenset(("ctrl", "v")), frozenset(("ctrl", "x")),
+    frozenset(("shift", "insert")),
 }
 VISUAL_BLOCKED_HOTKEYS = {
-    ("ctrl", "alt", "delete"), ("ctrl", "shift", "esc"),
-    ("ctrl", "shift", "escape"),
+    frozenset(("ctrl", "alt", "delete")),
+    frozenset(("ctrl", "shift", "esc")),
+    frozenset(("ctrl", "shift", "escape")),
+    frozenset(("win", "r")), frozenset(("win", "x")),
 }
 
 VISUAL_LOCK = threading.Lock()
@@ -969,7 +1272,7 @@ VISUAL = {
     "minutes": VISUAL_DEFAULT_MINUTES, "requested_at": 0.0,
     "started_at": 0.0, "until": 0.0, "last_activity": 0.0,
     "last_action_at": 0.0, "last_action": "", "log": [], "result": "",
-    "error": "", "pending": None, "generation": 0,
+    "error": "", "pending": None, "generation": 0, "screen_generation": 0,
 }
 
 
@@ -986,58 +1289,95 @@ def _visual_log_locked(line):
         VISUAL["last_action"] = line
 
 
+def _visual_public_locked():
+    """visual_public() for callers already holding VISUAL_LOCK."""
+    now = time.time()
+    pending = VISUAL.get("pending")
+    pending_out = None
+    if pending:
+        pending_out = {
+            "action": dict(pending.get("public_action") or {}),
+            "reason": pending.get("reason") or "",
+            "left": max(0, int(pending.get("expires", now) - now)),
+        }
+        # The person confirming a type action must see what will be
+        # typed, not just its length. Pending only: never logged, and
+        # the page must render it as text, never as HTML.
+        text = (pending.get("action") or {}).get("text") or ""
+        if text:
+            pending_out["text_preview"] = text[:500]
+            pending_out["text_length"] = len(text)
+            pending_out["text_truncated"] = len(text) > 500
+    return {
+        "state": VISUAL["state"], "session": VISUAL["session"],
+        "client_id": VISUAL["client_id"],
+        "client_name": VISUAL["client_name"], "task": VISUAL["task"],
+        "mode": VISUAL["mode"], "source": VISUAL.get("source", "typed"),
+        "step": VISUAL["step"],
+        "max_steps": VISUAL["max_steps"],
+        "left": max(0, int(VISUAL["until"] - now))
+                if VISUAL["state"] in ("running", "executing",
+                                      "waiting_confirmation")
+                else 0,
+        "last_action": VISUAL["last_action"],
+        "log": list(VISUAL["log"]), "result": VISUAL["result"],
+        "error": VISUAL["error"], "pending": pending_out,
+    }
+
+
 def visual_public():
     """Session state safe for the phone and PC page. Never contains a key."""
-    now = time.time()
     with VISUAL_LOCK:
-        pending = VISUAL.get("pending")
-        pending_out = None
-        if pending:
-            pending_out = {
-                "action": dict(pending.get("public_action") or {}),
-                "reason": pending.get("reason") or "",
-                "left": max(0, int(pending.get("expires", now) - now)),
-            }
-        return {
-            "state": VISUAL["state"], "session": VISUAL["session"],
-            "client_id": VISUAL["client_id"],
-            "client_name": VISUAL["client_name"], "task": VISUAL["task"],
-            "mode": VISUAL["mode"], "step": VISUAL["step"],
-            "max_steps": VISUAL["max_steps"],
-            "left": max(0, int(VISUAL["until"] - now))
-                    if VISUAL["state"] in ("running", "waiting_confirmation")
-                    else 0,
-            "last_action": VISUAL["last_action"],
-            "log": list(VISUAL["log"]), "result": VISUAL["result"],
-            "error": VISUAL["error"], "pending": pending_out,
-        }
+        return _visual_public_locked()
+
+
+def _visual_current(generation=None, session=None):
+    with VISUAL_LOCK:
+        if generation is not None and generation != VISUAL["generation"]:
+            return False
+        if session is not None and not hmac.compare_digest(
+                str(session), VISUAL["session"]):
+            return False
+        return True
 
 
 def visual_is_active():
     with VISUAL_LOCK:
-        return VISUAL["state"] in ("waiting_approval", "running",
+        return VISUAL["state"] in ("waiting_approval", "approving", "running", "executing",
                                    "waiting_confirmation")
 
 
 def visual_stop(why="stopped", state="stopped", result="", error="",
-                close_screen=True):
-    """Stop the visual session. Safe to call when no session exists."""
+                close_screen=True, generation=None, session=None):
+    """Stop the visual session. Safe to call when no session exists.
+
+    Idempotent and generation-safe: a session that already ended keeps
+    its done/ask_user/error result (a late stop never rewrites it), a
+    caller holding a stale generation/session stops nothing, and only
+    the screen session this visual session opened is closed -- never a
+    manual share that happens to be on."""
     with VISUAL_LOCK:
-        was = VISUAL["state"] not in ("idle", "stopped", "done", "ask_user",
-                                      "error")
-        session = VISUAL["session"]
+        if generation is not None and generation != VISUAL["generation"]:
+            return _visual_public_locked()
+        if session is not None and not hmac.compare_digest(
+                str(session), VISUAL["session"]):
+            return _visual_public_locked()
+        if VISUAL["state"] in ("idle", "stopped", "done", "ask_user",
+                               "error"):
+            return _visual_public_locked()
+        session_id = VISUAL["session"]
+        screen_generation = int(VISUAL.get("screen_generation") or 0)
         VISUAL["generation"] += 1
         VISUAL["state"] = state
         VISUAL["pending"] = None
+        VISUAL["screen_generation"] = 0
         VISUAL["result"] = _visual_clean_text(result, 1000)
         VISUAL["error"] = _visual_clean_text(error, 500)
         VISUAL["last_activity"] = time.time()
-        if was or state in ("done", "ask_user", "error"):
-            _visual_log_locked("visual %s: %s" % (state, why))
-    if was:
-        audit("#- VISUAL %s session=%s why=%s" % (state, session, why))
-    if close_screen and SCREEN["on"]:
-        screen_close("visual %s" % state)
+        _visual_log_locked("visual %s: %s" % (state, why))
+    audit("#- VISUAL %s session=%s why=%s" % (state, session_id, why))
+    if close_screen and screen_generation:
+        screen_close("visual %s" % state, generation=screen_generation)
     return visual_public()
 
 
@@ -1075,7 +1415,9 @@ def visual_map_point(x, y, size, origin):
 def _visual_key_name(value):
     name = str(value or "").strip().lower().replace(" ", "").replace("_", "")
     aliases = {
-        "control": "ctrl", "command": "win", "windows": "win",
+        "control": "ctrl", "command": "win", "windows": "win", "meta": "win",
+        "super": "win", "cmd": "win", "lwin": "win", "rwin": "win",
+        "option": "alt", "opt": "alt",
         "return": "enter", "del": "delete", "pgup": "pageup",
         "pgdn": "pagedown", "page-up": "pageup", "page-down": "pagedown",
         "arrowleft": "left", "arrowright": "right", "arrowup": "up",
@@ -1088,23 +1430,44 @@ def _visual_key_name(value):
 
 
 def visual_action_needs_confirmation(action):
-    """Conservative confirmation gate for irreversible-looking actions."""
+    """Conservative confirmation gate for irreversible-looking actions.
+
+    A superset, not a sample: every executable kind is judged, typed
+    text is judged by its content (a newline is an Enter that submits,
+    sends or runs whatever was typed), and the Win/Menu keys confirm
+    because Win-then-type walks around the blocked Win+R hotkey."""
     if action.get("requires_confirmation"):
         return True, "the model marked this action for confirmation"
     kind = action.get("type")
-    if kind == "key" and action.get("key") == "delete":
-        return True, "Delete key"
+    if kind == "key" and action.get("key") in ("delete", "win", "menu"):
+        return True, "%s key" % action.get("key")
     if kind == "hotkey":
-        combo = tuple(action.get("keys") or ())
-        if combo in VISUAL_DESTRUCTIVE_HOTKEYS:
-            return True, "hotkey %s" % "+".join(combo)
-    if kind in ("click", "double_click", "right_click", "drag", "key",
-                "hotkey"):
+        combo = frozenset(action.get("keys") or ())
+        if any(d <= combo for d in VISUAL_DESTRUCTIVE_HOTKEYS) \
+                or "win" in combo:
+            return True, "hotkey %s" % "+".join(sorted(combo))
+    if kind == "type":
+        text = action.get("text") or ""
+        if "\n" in text or "\r" in text:
+            return True, "typed text contains Enter (it submits/sends/runs)"
+        if len(text) > 500:
+            return True, "long typed text (%d chars)" % len(text)
+        if re.search(r"(?i)(password|passwd|passcode|otp|one[- ]time|"
+                     r"verification code|api[_ -]?key|secret|token|"
+                     r"card number|cvv|pin\b|كلمة السر|رمز التحقق|"
+                     r"رقم البطاقة)", text) or re.search(
+                r"\b(?:\d[ -]?){13,19}\b", text):
+            return True, "typed text looks sensitive (password/OTP/card/token)"
+        if re.match(r"(?is)^\s*(cmd|powershell|pwsh|bash|sh|del|erase|rm|"
+                    r"rmdir|format|shutdown|restart|reg|net|sc|schtasks|"
+                    r"curl|wget|python|py|node|start)\b", text):
+            return True, "typed text starts like a shell command"
+    if kind in VISUAL_POINTER_ACTIONS or kind in ("type", "key", "hotkey"):
         hay = " ".join(str(action.get(k) or "") for k in
-                       ("target", "reason", "message")).lower()
+                       ("target", "reason", "message", "text")).lower()
         for word in VISUAL_DESTRUCTIVE_WORDS:
             if word in hay:
-                return True, "target/reason mentions %s" % word
+                return True, "target/reason/text mentions %s" % word
     return False, ""
 
 
@@ -1169,6 +1532,8 @@ def validate_visual_action(raw, size=None, origin=None):
         if isinstance(amount, bool) or not isinstance(amount, (int, float)):
             raise ValueError("scroll amount must be a number")
         amount = int(amount)
+        if 0 < abs(amount) <= 20:
+            amount *= 120
         if amount == 0 or abs(amount) > 2400:
             raise ValueError("scroll amount must be -2400..2400 and not zero")
         action["amount"] = amount
@@ -1192,7 +1557,8 @@ def validate_visual_action(raw, size=None, origin=None):
         action["keys"] = [_visual_key_name(k) for k in keys]
         if len(set(action["keys"])) != len(action["keys"]):
             raise ValueError("hotkey keys must not repeat")
-        if tuple(action["keys"]) in VISUAL_BLOCKED_HOTKEYS:
+        if any(b <= frozenset(action["keys"])
+                   for b in VISUAL_BLOCKED_HOTKEYS):
             raise ValueError("that hotkey is blocked")
     if kind == "wait":
         seconds = raw.get("seconds", 1)
@@ -1256,7 +1622,8 @@ def execute_visual_action(action, generation=None):
     if generation is not None:
         with VISUAL_LOCK:
             if generation != VISUAL["generation"] or \
-                    VISUAL["state"] not in ("running", "waiting_confirmation"):
+                    VISUAL["state"] not in ("running", "executing",
+                                            "waiting_confirmation"):
                 return False, "visual session stopped"
     LAST_INPUT[0] = time.time()
     if kind == "wait":
@@ -1293,34 +1660,45 @@ def execute_visual_action(action, generation=None):
             points.append("[BridgeInput]::MoveTo(%d,%d)" % (
                 int(round(x + (x2 - x) * i / steps)),
                 int(round(y + (y2 - y) * i / steps))))
-        body = ("[BridgeInput]::MouseAt(%d,%d,2,0); Start-Sleep -Milliseconds 80; "
-                % (x, y) + "; Start-Sleep -Milliseconds 25; ".join(points)
+        # every press is checked: only the last expression used to be
+        # judged, so a refused press still reported a successful drag
+        body = ("if (-not [BridgeInput]::MouseAt(%d,%d,2,0)) "
+                "{ throw 'input refused (own window)' }; "
+                "Start-Sleep -Milliseconds 80; " % (x, y)
+                + "; Start-Sleep -Milliseconds 25; ".join(
+                    "$null = " + p for p in points)
                 + "; [BridgeInput]::MouseAt(%d,%d,4,0)" % (x2, y2))
         return _input_call(body, wait=6)
-    flags = {"click": (2, 4), "right_click": (8, 16)} 
+    flags = {"click": (2, 4), "right_click": (8, 16)}
     if kind == "double_click":
-        body = ("[BridgeInput]::MouseAt(%d,%d,2,0); "
-                "[BridgeInput]::MouseAt(%d,%d,4,0); "
+        body = ("if (-not [BridgeInput]::MouseAt(%d,%d,2,0)) "
+                "{ throw 'input refused (own window)' }; "
+                "$null = [BridgeInput]::MouseAt(%d,%d,4,0); "
                 "Start-Sleep -Milliseconds 90; "
-                "[BridgeInput]::MouseAt(%d,%d,2,0); "
+                "if (-not [BridgeInput]::MouseAt(%d,%d,2,0)) "
+                "{ throw 'input refused (own window)' }; "
                 "[BridgeInput]::MouseAt(%d,%d,4,0)" % (x, y, x, y, x, y, x, y))
         return _input_call(body)
     down, up = flags[kind]
-    return _input_call("[BridgeInput]::MouseAt(%d,%d,%d,0); "
-                       "[BridgeInput]::MouseAt(%d,%d,%d,0)"
-                       % (x, y, down, x, y, up))
+    return _input_call(
+        "if (-not [BridgeInput]::MouseAt(%d,%d,%d,0)) "
+        "{ throw 'input refused (own window)' }; "
+        "[BridgeInput]::MouseAt(%d,%d,%d,0)" % (x, y, down, x, y, up))
 
 
-def screen_input(kind, x, y, amount=0, button="left", x2=None, y2=None):
+def screen_input(kind, x, y, amount=0, button="left", x2=None, y2=None,
+                 owner_id=None, generation=None):
     """Manual phone touch input, in screenshot pixels.
 
     Kept for the existing screen panel. It is reachable only while an
     approved Drive/control session is open; the handler enforces that.
     """
-    if kind not in INPUT_KINDS:
-        return False, "input kind is not allowlisted"
-    width, height = SCREEN.get("size") or (0, 0)
-    left, top = SCREEN.get("origin") or (0, 0)
+    if kind not in ("move", "click", "double_click", "right_click",
+                    "drag", "scroll"):
+        return False, "manual input is pointer-only; type/key/hotkey/wait are not accepted here"
+    with SCREEN_LOCK:
+        width, height = SCREEN.get("size") or (0, 0)
+        left, top = SCREEN.get("origin") or (0, 0)
     try:
         x, y = int(x), int(y)
     except Exception:
@@ -1339,43 +1717,72 @@ def screen_input(kind, x, y, amount=0, button="left", x2=None, y2=None):
         if width and height and not (0 <= x2 < width and 0 <= y2 < height):
             return False, "coordinates outside the screen"
         action["px2"], action["py2"] = x2 + int(left), y2 + int(top)
+    if owner_id is not None or generation is not None:
+        snap = {"on": True, "generation": generation}
+        if generation is None:
+            snap = _screen_snapshot()
+        if not _screen_still(snap, owner_id=owner_id, need_control=True):
+            return False, "screen session changed or closed"
     return execute_visual_action(action)
+
+
+INPUT_TICK_LOCK = threading.Lock()
 
 
 def input_allowed_now():
     """A ceiling on how fast the phone may poke the PC."""
     now = time.time()
-    INPUT_TICK.append(now)
-    while INPUT_TICK and now - INPUT_TICK[0] > 1.0:
-        INPUT_TICK.pop(0)
-    return len(INPUT_TICK) <= INPUT_MAX_PER_SEC
+    with INPUT_TICK_LOCK:
+        INPUT_TICK.append(now)
+        while INPUT_TICK and now - INPUT_TICK[0] > 1.0:
+            INPUT_TICK.pop(0)
+        return len(INPUT_TICK) <= INPUT_MAX_PER_SEC
 
 
-def screen_close(why="stopped"):
-    """End screen sharing and take the last picture off the disk."""
+def screen_close(why="stopped", generation=None):
+    """End screen sharing and take the last picture off the disk.
+
+    With generation given, only that session is closed: a late close for
+    an old session never kills a newer one. Returns True if it closed."""
     with SCREEN_LOCK:
+        if generation is not None and (
+                not SCREEN["on"]
+                or int(SCREEN.get("generation") or 0) != generation):
+            return False
         was = SCREEN["on"]
+        closed_generation = int(SCREEN.get("generation") or 0)
+        SCREEN["generation"] = closed_generation + 1
         SCREEN.update({"on": False, "by": "", "by_id": "", "control": False,
                        "since": 0.0, "until": 0.0, "last_frame": 0.0})
     if was:
         audit("#- SCREEN off (%s)" % why)
-    # A visual session cannot outlive its screen. Avoid recursion when
-    # visual_stop itself is the caller closing the screen.
+    # A visual session cannot outlive its screen. Capture its identity
+    # under the lock and stop exactly that session: a newer visual
+    # session started meanwhile is never killed by this late close, and
+    # a manual share closing never stops an unrelated visual session.
     with VISUAL_LOCK:
-        visual_live = VISUAL["state"] in ("running", "waiting_confirmation")
-    if visual_live:
-        visual_stop("screen closed: %s" % why, close_screen=False)
+        visual_live = VISUAL["state"] in ("approving", "running",
+                                          "executing",
+                                          "waiting_confirmation")
+        visual_generation = VISUAL["generation"]
+        visual_session = VISUAL["session"]
+        visual_screen = int(VISUAL.get("screen_generation") or 0)
+    if visual_live and visual_screen in (0, closed_generation):
+        visual_stop("screen closed: %s" % why, close_screen=False,
+                    generation=visual_generation, session=visual_session)
     try:
         INPUT_HELPER.stop()
     except Exception:
         pass
-    INPUT_TICK.clear()
+    with INPUT_TICK_LOCK:
+        INPUT_TICK.clear()
     try:
         for name in os.listdir(LOG_DIR):
             if name.startswith("screen") and name.endswith(".jpg"):
                 os.remove(os.path.join(LOG_DIR, name))
     except Exception:
         pass
+    return True
 
 
 def screen_tick():
@@ -1387,12 +1794,15 @@ def screen_tick():
                 on = SCREEN["on"]
                 until = SCREEN["until"]
                 last = SCREEN["last_frame"]
+                screen_gen = int(SCREEN.get("generation") or 0)
             action_to_stop = None
             confirmation_timed_out = False
             # All VISUAL state checks/mutation in one lock block; visual_stop
             # is deferred until after the lock is released (no nesting).
             with VISUAL_LOCK:
                 vstate = VISUAL["state"]
+                vgeneration = VISUAL["generation"]
+                vsession = VISUAL["session"]
                 vuntil = VISUAL["until"]
                 vlast = VISUAL["last_activity"]
                 vrequested = VISUAL["requested_at"]
@@ -1402,7 +1812,8 @@ def screen_tick():
                     action_to_stop = (
                         "approval timed out", "error", "",
                         "طلب التحكم خلص وقته من غير موافقة الكمبيوتر")
-                elif vstate in ("running", "waiting_confirmation"):
+                elif vstate in ("running", "executing",
+                                "waiting_confirmation"):
                     if pending and now > pending.get("expires", now):
                         VISUAL["pending"] = None
                         VISUAL["state"] = "running"
@@ -1422,12 +1833,14 @@ def screen_tick():
                 audit("#- VISUAL confirmation timed out; not executed")
             if action_to_stop is not None:
                 why, state, result, error = action_to_stop
-                visual_stop(why, state=state, result=result, error=error)
+                visual_stop(why, state=state, result=result, error=error,
+                            generation=vgeneration, session=vsession)
             if on:
                 if until and now > until:
-                    screen_close("time is up")
+                    screen_close("time is up", generation=screen_gen)
                 elif last and now - last > SCREEN_IDLE_CLOSE:
-                    screen_close("no pictures for %ds" % int(SCREEN_IDLE_CLOSE))
+                    screen_close("no pictures for %ds" % int(SCREEN_IDLE_CLOSE),
+                                 generation=screen_gen)
         except Exception as exc:
             err("screen tick", exc)
         SHUTTING_DOWN.wait(3)
@@ -1921,7 +2334,9 @@ def load_state():
     roots = STATE.get("read_roots")
     STATE["read_roots"] = [r for r in roots if isinstance(r, str)] \
         if isinstance(roots, list) else []
-    STATE.setdefault("created", now_iso())
+    _sanitize_clients()
+    if not isinstance(STATE.get("created"), str) or not STATE["created"]:
+        STATE["created"] = now_iso()
     # pairing requests never outlive a restart
     STATE["pending"] = []
     save_state()
@@ -1963,11 +2378,14 @@ def now_iso():
 MODES = ("full", "read", "custom")
 
 READ_ONLY = re.compile(
-    r"^\s*(dir|type|more|findstr|where|whoami|hostname|ipconfig|systeminfo|"
-    r"tasklist|vol|tree|cd|echo|ver|driverquery|netstat|"
-    r"(date|time)\s+/t\s*$|"
-    r"fsutil\s+volume\s+diskfree|"
-    r"wmic\s+\w+\s+get\s)", re.I)
+    r"^\s*(?:dir|type|more|findstr|where|whoami|hostname|ipconfig|systeminfo|"
+    r"tasklist|vol|tree|cd|echo|ver|driverquery|netstat)\b|"
+    r"^\s*(?:date|time)\s+/t\s*$|"
+    r"^\s*fsutil\s+volume\s+diskfree\b", re.I)
+READ_HEADS = {"dir", "type", "more", "findstr", "where", "whoami",
+              "hostname", "ipconfig", "systeminfo", "tasklist", "vol",
+              "tree", "cd", "echo", "ver", "driverquery", "netstat",
+              "date", "time", "fsutil"}
 # Note: bare "set"/"path"/"chcp"/"date"/"time" are NOT read-only here: set
 # prints the whole environment (secrets included) and the others can change
 # state or wait for typed input. PowerShell is judged separately below.
@@ -1983,8 +2401,26 @@ RISKY = [
     r"set-item", r"stop-process", r"remove-", r"add-content", r"out-file",
     r"new-item", r"taskkill", r"powershell\s+.*-enc", r"\bpy(th(on)?)?\s+-c\b",
     r"cmd(\.exe)?\s+/c", r"\bset-content\b", r"certutil", r"reg\s+import",
-    r">\s*[a-z]:", r"\bwmic\b", r"\bschtasks\b", r"\bnet\s+share\b",
+    r">\s*\S", r"\bwmic\b", r"\bpy(\.exe)?\b", r"\bpython[0-9.]*\b",
+    r"cmd(\.exe)?\s+/k\b", r"cmd\.exe\s*/c\b", r"\bcmd(\.exe)?\b",
+    r"\b(reg\s+query|cmdkey|vaultcmd|certreq|for)\b", r"[!]", r"\breg\s+(save|export|copy|load|unload|restore)\b",
+    r"\bsc\s+(config|start|failure)\b", r"\bnet\s+(use|config|accounts)\b",
+    r"\b(netsh|wsl|bash|sh|perl|ruby|php|java|csc|msbuild|forfiles|tar|setx|ssh|scp|sftp|ftp|msiexec|winget|choco|pip|npm|git|ffmpeg)\b", r"\b(powershell|pwsh|python[0-9.]*|node|wscript|cscript|mshta|rundll32|regsvr32|bitsadmin|curl|wget|start|mkdir|mklink)\b", r"\bnet\s+(stop|start)\b", r"\bsc\s+create\b", r"\bschtasks\s+/run\b", r"[|&;]", r"\bschtasks\b", r"\bnet\s+share\b",
+    # environment leaks / GUI launchers / variable expansion (custom mode)
+    r"^\s*(set|setlocal|path|chcp|prompt|title|assoc|ftype)\b",
+    r"%[^%\s]*%", r"%[A-Za-z_][A-Za-z0-9_]*",
 ]
+# Custom mode: the head word may not be a GUI launcher or an arbitrary
+# program file/path (echo/type mentioning such a name stays allowed).
+CUSTOM_GUI_HEADS = {
+    "explorer", "notepad", "calc", "calculator", "mspaint", "paint",
+    "wordpad", "regedit", "control", "mmc", "taskmgr", "chrome", "msedge",
+    "firefox", "iexplore", "code", "devenv", "hh", "winhlp32", "openwith",
+    "consent", "eventvwr", "msconfig", "dxdiag", "winver", "magnify",
+    "narrator", "osk", "snippingtool", "screenclippinghost", "set",
+    "setlocal", "path", "chcp", "prompt", "assoc", "ftype", "call",
+    "start", "runas", "sudo", "cmd",
+}
 
 
 def hash_token(token):
@@ -2030,40 +2466,149 @@ def new_cmd_id():
     return "k" + secrets.token_hex(3)
 
 
-def _powershell_read_ok(cmd):
-    """Only a plain Get-* look, with plain arguments, for a read-only client.
+def _read_path_ok(tok, cwd="", roots=None):
+    """One path token judged against the read roots (secret names refused).
 
-    "powershell -c get-process" was the old prefix test, and it also waved
-    through subexpressions and script blocks: get-process $(...),
-    get-content (something), get-item env:... and friends. Here every
-    character that could start another expression is refused, switches may
-    only carry plain values, registry/environment drives are refused, and
-    a secret-looking path is refused.
-    """
-    c = (cmd or "").strip()
-    if re.search(r"[$(){}[\]`'\"<>|&;%,@\r\n^!]", c):
+    Only a plain filesystem path passes: a provider drive (HKCU:, Env:,
+    Cert:, variable:...), a drive-relative path (C:secret.txt), an ADS
+    suffix (file:hidden) and a UNC share are all refused, however they
+    are spelled -- joined onto the folder they would look "inside"."""
+    if roots is None:
+        roots = [os.path.realpath(x) for x in read_roots()]
+    if not roots or not tok or "*" in tok or "?" in tok or "~" in tok:
         return False
-    m = re.match(r"(?i)^powershell(?:\.exe)?\s+"
+    if tok.startswith("\\\\") or tok.startswith("//"):
+        return False                      # a share off this machine
+    if ":" in tok and not re.match(r"^[A-Za-z]:[\\/][^:]*$", tok):
+        return False                      # provider/ADS/drive-relative
+    base = cwd or roots[0]
+    path = tok if (os.path.isabs(tok)
+                   or re.match(r"^[A-Za-z]:[\\/]", tok)) \
+        else os.path.join(base, tok)
+    real = os.path.realpath(path)
+    if is_secret_path(tok) or is_secret_path(real):
+        return False
+    return _inside(real, roots)
+
+
+# The whole PowerShell read allowlist: named cmdlets, named parameters.
+# "Any Get-*" was a superset of safe: Get-WmiObject/Get-CimInstance,
+# Get-EventLog/Get-WinEvent, Get-ScheduledTask, Get-LocalUser,
+# Get-Variable and friends all start with Get-. Parameter names must be
+# spelled in full (PowerShell accepts abbreviations like -Pa for -Path,
+# and -ComputerName turns a local look into a remote query).
+PS_READ_CMDLETS = {
+    "get-childitem", "get-item", "get-location", "get-date",
+    "get-process", "get-service", "get-computerinfo", "get-host",
+    "get-culture", "get-uiculture", "get-timezone", "get-volume",
+    "get-disk", "get-partition", "get-netadapter", "get-netipaddress",
+    "get-netipconfiguration", "get-filehash", "get-acl",
+    "get-itemproperty",
+}
+PS_FS_CMDLETS = {"get-childitem", "get-item", "get-acl",
+                 "get-itemproperty", "get-filehash"}
+PS_VALUE_PARAMS = {"path", "literalpath", "name", "filter", "include",
+                   "exclude", "depth", "displayname", "processname",
+                   "id", "format", "algorithm", "attributes",
+                   "erroraction", "warningaction", "informationaction"}
+PS_SWITCH_PARAMS = {"recurse", "force", "file", "directory", "hidden",
+                    "readonly", "system", "verbose", "debug",
+                    "dependentservices", "requiredservices", "all",
+                    "listavailable"}
+
+
+def _powershell_read_ok(cmd, cwd=""):
+    """Only an allowlisted cmdlet, with allowlisted parameters, read-only.
+
+    Filesystem cmdlets have every path judged against the read roots
+    (provider drives like HKCU:/Env: refused by _read_path_ok however
+    they arrive: positional, -Path value, or -Path:value), recursion
+    may not walk through a link or a secret name, and no other cmdlet
+    takes a positional argument that could name a class/log/account.
+    Subexpressions/script blocks/wildcards are refused."""
+    c = (cmd or "").strip()
+    if re.search(r"[$(){}[\]`'\"<>|&;%,@\r\n^!*?~]", c):
+        return False
+    m = re.match(r"(?i)^(?:powershell|pwsh)(?:\.exe)?\s+"
                  r"(?:-noprofile\s+)?(?:-noninteractive\s+)?"
                  r"(?:-command\s+|-c\s+)?"
                  r"(get-[a-z]+(?:-[a-z]+)?)(?:\s+(.*))?$", c)
     if not m:
         return False
+    cmdlet = m.group(1).lower()
+    if cmdlet not in PS_READ_CMDLETS:
+        return False
     rest = (m.group(2) or "").strip()
+    roots = [os.path.realpath(x) for x in read_roots()]
     if not rest:
         return True
-    for tok in rest.split():
-        if re.match(r"(?i)^(env|hkcu|hklm|hkcr|hku|hkcc|registry|variable|"
-                    r"function|alias|cert|wsman):", tok):
+    toks = rest.split()
+    recursive = False
+    depth = None
+    targets = []
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        i += 1
+        if not re.match(r"^-?[A-Za-z0-9_.\-\\/:]+$", tok):
             return False
-        if ":" in tok and not re.match(r"^[A-Za-z]:[\\/]", tok):
+        if tok.startswith("-"):
+            pm = re.match(r"(?i)^-([a-z]+)(?:[:=](.+))?$", tok)
+            if not pm:
+                return False
+            name = pm.group(1).lower()
+            value = pm.group(2)
+            if name in PS_SWITCH_PARAMS:
+                if value is not None:
+                    return False      # -Recurse:true and friends: no
+                if name == "recurse":
+                    recursive = True
+                continue
+            if name not in PS_VALUE_PARAMS:
+                return False          # abbreviated/remote/unknown param
+            if value is None:
+                if i >= len(toks):
+                    return False
+                value = toks[i]
+                i += 1
+            if name == "depth":
+                if not re.match(r"^\d{1,2}$", value) or int(value) > 5:
+                    return False      # -Depth 999 walks the whole tree
+                depth = int(value)
+                if depth > 0:
+                    recursive = True  # depth alone recurses in PS
+                continue
+            if name in ("path", "literalpath"):
+                if not _read_path_ok(value, cwd, roots):
+                    return False
+                targets.append(value)
+            elif any(ch in value for ch in "/\\:") or ".." in value \
+                    or is_secret_path(value):
+                return False          # a name/filter is never a path
+            continue
+        # positional argument
+        if cmdlet in PS_FS_CMDLETS:
+            if not _read_path_ok(tok, cwd, roots):
+                return False
+            targets.append(tok)
+        elif cmdlet in ("get-process", "get-service"):
+            if any(ch in tok for ch in "/\\:") or ".." in tok \
+                    or is_secret_path(tok):
+                return False
+        else:
             return False
-        if not re.match(r"^-?[A-Za-z0-9_.\-\\/:*?]+$", tok):
-            return False
-        if is_secret_path(tok):
-            return False
+    if recursive:
+        base = cwd or (roots[0] if roots else "")
+        folders = []
+        for target in targets or [base]:
+            path = target if os.path.isabs(target) \
+                else os.path.join(base, target)
+            folders.append(os.path.realpath(path))
+        for folder in folders:
+            if not os.path.isdir(folder) \
+                    or not _recursive_listing_ok(folder):
+                return False
     return True
-
 
 def command_allowed(client, cmd, cwd, timeout):
     """(ok, reason). The PC itself is never restricted."""
@@ -2077,26 +2622,110 @@ def command_allowed(client, cmd, cwd, timeout):
         return False, "time limit for this client is %ss" % limits.get("max_timeout")
     if mode == "full":
         return True, ""
-    allow = [os.path.realpath(x).lower()
-             for x in (limits.get("allow_cwd") or []) if isinstance(x, str)]
+    allow = [x for x in (limits.get("allow_cwd") or [])
+             if isinstance(x, str)]
     if allow:
-        here = os.path.realpath(cwd).lower() if cwd else ""
-        if not here or not any(here == x or here.startswith(x + os.sep)
-                               or here.startswith(x + "/") for x in allow):
+        if not cwd or not _inside(os.path.realpath(cwd), allow):
             return False, "this client may only work inside: %s" % ", ".join(allow)
     if mode == "read":
+        if FORBID.search(cmd) or "~" in cmd or not _quotes_ok(cmd):
+            return False, "read-only client: forbidden path/operator"
         if re.search(r"[>|&;\r\n%^`$]", cmd):
             return False, "read-only client: no redirects, pipes or chained commands"
+        if _cwd_shadow(cmd, cwd):
+            return False, "read-only client: a planted executable shadows that command"
         if re.match(r"(?i)^\s*(powershell|pwsh)(\.exe)?\b", cmd):
-            if not _powershell_read_ok(cmd):
-                return False, "read-only client: only a plain PowerShell Get-* look"
+            if not _powershell_read_ok(cmd, cwd):
+                return False, "read-only client: only an allowlisted PowerShell look"
             return True, ""
         if not READ_ONLY.match(cmd):
             return False, "read-only client: command not on the read-only list"
-        for tok in _tokens(cmd)[1:]:
-            if is_secret_path(tok):
-                return False, "read-only client: that path looks secret"
+        roots = [os.path.realpath(x) for x in read_roots()]
+        toks = _tokens(cmd)
+        head = toks[0].lower() if toks else ""
+        if head not in READ_HEADS:
+            return False, "read-only client: command not on the read-only list"
+        # cmd.exe also splits arguments on commas and equals signs, so
+        # type notes.txt,..\..\secret is two files to cmd and one
+        # innocent-looking token to a whitespace splitter
+        if head in ("dir", "type", "more", "findstr", "where", "tree",
+                    "cd", "vol", "fsutil"):
+            unquoted = re.sub(r'"[^"]*"', "", cmd)
+            if "," in unquoted or "=" in unquoted:
+                return False, "read-only client: comma/equals separators are not allowed"
+        # fsutil is only the one read-only form READ_ONLY matched
+        rest = toks[1:]
+        if head == "fsutil":
+            rest = toks[3:]
+        for tok in rest:
+            low = tok.lower()
+            if head == "where" and re.match(r"^[-/]r([:=].*)?$", low):
+                return False, "read-only client: where /r is not allowed"
+            # /f and /g read a file list/pattern file, /d searches other
+            # folders, /s reads the same name in every subfolder
+            # (secret folders and junctions included): none is a plain read
+            if head == "findstr" and re.match(r"^[-/][fgds]([:=].*)?$", low):
+                return False, "read-only client: findstr /f /g /d /s are not allowed"
+            if head in ("systeminfo", "tasklist", "driverquery") \
+                    and re.match(r"^[-/](s|u|p)([:=].*)?$", low):
+                return False, "read-only client: no remote-machine switches"
+            if head == "systeminfo" and low.startswith(("/", "-")):
+                return False, "read-only client: systeminfo takes no switches here"
+            if head == "netstat" and low not in (
+                    "-a", "-n", "-o", "-an", "-ao", "-no", "-ano"):
+                return False, "read-only client: netstat only -a/-n/-o combos"
+            if head == "tasklist" and low not in (
+                    "/svc", "-svc", "/v", "-v", "/nh", "-nh"):
+                return False, "read-only client: tasklist switch not allowed"
+            if head == "driverquery" and low not in ("/v", "-v", "/nh", "-nh"):
+                return False, "read-only client: driverquery switch not allowed"
+            if head == "ipconfig" and low not in ("/all", "-all"):
+                return False, "read-only client: ipconfig only plain or /all"
+            if head == "whoami" and low not in ("/user", "-user"):
+                return False, "read-only client: whoami only plain or /user"
+            if head in ("hostname", "ver") and low.startswith(("/", "-")):
+                return False, "read-only client: that command takes no switches here"
+            if head in ("date", "time") and low not in ("/t", "-t"):
+                return False, "read-only client: date/time only /t"
+            if "*" in tok or "?" in tok:
+                return False, "read-only client: wildcards are not allowed"
+            if re.match(r"^[A-Za-z]:(?![\\/])", tok):
+                return False, "read-only client: drive-relative paths are not allowed"
+            # A switch carrying a path value is judged by its value.
+            sm = re.match(r"^(?:--?|/)[A-Za-z?][A-Za-z0-9_-]*[:=](.+)$", tok)
+            if sm and (any(ch in sm.group(1) for ch in "/\\:")
+                       or ".." in sm.group(1)):
+                tok = sm.group(1)
+            elif _switch(tok):
+                continue
+            # Everything else is a path token -- including ones starting
+            # with / or - ("-../../x", "/etc/passwd") -- and is judged
+            # against the read roots. Plain words (echo text, a where
+            # target, a findstr pattern) resolve inside the base folder.
+            if not _read_path_ok(tok, cwd, roots):
+                if is_secret_path(tok):
+                    return False, "read-only client: that path looks secret"
+                return False, "read-only client: outside read roots"
+        if head == "tree" or (head == "dir" and any(
+                t.lower() == "/s" for t in rest)):
+            # recursive listing: no walking through links/secret names
+            if not read_paths_ok(cmd, cwd):
+                return False, "read-only client: recursive listing crosses a link or secret name"
         return True, ""
+    # custom
+    if re.search(r"[\x00-\x1f\x7f]", cmd) or FORBID.search(cmd) \
+            or "^" in cmd or "%" in cmd or "!" in cmd \
+            or not _quotes_ok(cmd):
+        return False, "this client may not run destructive commands"
+    toks = _tokens(cmd)
+    head = toks[0].lower() if toks else ""
+    head_base = re.split(r"[\\/]", head)[-1]
+    head_stem = head_base.rsplit(".", 1)[0] if "." in head_base else head_base
+    if (head != head_base or head_stem in CUSTOM_GUI_HEADS
+            or re.search(r"\.(exe|bat|cmd|ps1|vbs|vbe|js|jse|wsf|wsh|msi|"
+                         r"com|scr|hta|jar|py|pyw|dll|ocx|cpl|msc|lnk|"
+                         r"url|reg|inf)$", head_base)):
+        return False, "this client may not run destructive commands"
     low = cmd.lower()
     for pat in RISKY:
         if re.search(pat, low):
@@ -2160,8 +2789,16 @@ def err(msg, exc=None):
         pass
 
 
+def _log_limit(limit, default):
+    try:
+        return max(0, int(limit))
+    except (TypeError, ValueError):
+        return default
+
+
 def read_errors(limit=300):
-    if not os.path.exists(ERROR_PATH):
+    limit = _log_limit(limit, 300)
+    if not limit or not os.path.exists(ERROR_PATH):
         return []
     try:
         size = os.path.getsize(ERROR_PATH)
@@ -2177,11 +2814,14 @@ def read_errors(limit=300):
 
 
 def read_audit(limit=200):
-    if not os.path.exists(AUDIT_PATH):
+    limit = _log_limit(limit, 200)
+    if not limit or not os.path.exists(AUDIT_PATH):
         return []
     try:
-        with open(AUDIT_PATH, "r", encoding="utf-8", errors="replace") as fh:
-            lines = fh.readlines()
+        size=os.path.getsize(AUDIT_PATH)
+        with open(AUDIT_PATH,"rb") as fh:
+            if size>256*1024: fh.seek(size-256*1024); fh.readline()
+            lines=fh.read().decode("utf-8",errors="replace").splitlines(True)
     except Exception:
         return []
     return [ln.rstrip("\n") for ln in lines[-limit:]][::-1]
@@ -2318,7 +2958,18 @@ def _win_adapters():
     return rows
 
 
+_IPS_CACHE=(0.0,None)
+_IPS_LOCK=threading.Lock()
 def local_ips():
+    global _IPS_CACHE
+    with _IPS_LOCK:
+        ts,val=_IPS_CACHE
+        if val is not None and time.time()-ts<45: return list(val)
+    out=_local_ips_uncached()
+    with _IPS_LOCK:
+        _IPS_CACHE=(time.time(),tuple(out))
+    return list(out)
+def _local_ips_uncached():
     """Real IPv4 addresses only: no virtual cards, no loopback, no bluetooth."""
     rows = _win_adapters() if IS_WINDOWS else []
     if not rows:
@@ -2538,6 +3189,7 @@ def run_job(job):
         eof = False
         kill_sent = False
         last_publish = 0.0
+        exited_at = None     # proc exited but a child still holds the pipe
         while True:
             try:
                 chunk = q.get(timeout=0.2)
@@ -2557,10 +3209,18 @@ def run_job(job):
                 now = time.time()
                 if now - last_publish >= 0.5:
                     last_publish = now
-                    _publish_job(job, output=decode_output(b"".join(chunks)),
+                    _publish_job(job, output=decode_output(b"".join(chunks)[-131072:]),
                                  truncated=truncated)
             if eof and proc.poll() is not None:
                 break
+            if proc.poll() is not None and not eof:
+                # The command itself is done; a grandchild may hold the
+                # stdout pipe open for ages. Drain briefly, then finish
+                # with what we have instead of hanging to the timeout.
+                if exited_at is None:
+                    exited_at = time.time()
+                elif time.time() - exited_at > 2.0:
+                    break
             if job.get("killed_by") or SHUTTING_DOWN.is_set():
                 final_status = "killed"
                 if proc.poll() is None and not kill_sent:
@@ -2794,6 +3454,7 @@ def gemini_store(cfg):
     except Exception:
         pass
     os.replace(tmp, GEMINI_KEY_PATH)
+    _scrub_invalidate()
 
 
 def gemini_cap(cfg):
@@ -2804,6 +3465,29 @@ def gemini_cap(cfg):
     return max(1, min(cap, GEMINI_CAP_MAX))
 
 
+_SCRUB_CACHE=(0.0,())
+_SCRUB_LOCK=threading.Lock()
+def _scrub_cache():
+    # P1: refresh at most every 5s instead of reading 2 files per log line;
+    # provider/gemini stores also clear it via _scrub_invalidate().
+    global _SCRUB_CACHE
+    with _SCRUB_LOCK:
+        ts,val=_SCRUB_CACHE
+        if time.time()-ts<5: return val
+    vals=[]
+    try: vals.extend(provider_secret_values())
+    except Exception: pass
+    cfg=gemini_load()
+    for n in ("api_key","board_key","inbox_secret"):
+        if cfg.get(n): vals.append(str(cfg[n]))
+    out=tuple(vals)
+    with _SCRUB_LOCK:
+        _SCRUB_CACHE=(time.time(),out)
+    return out
+def _scrub_invalidate():
+    global _SCRUB_CACHE
+    with _SCRUB_LOCK:
+        _SCRUB_CACHE=(0.0,())
 def gemini_scrub(text, cfg=None):
     """No log line and no board post may carry a secret, plain or URL-quoted.
 
@@ -2813,13 +3497,13 @@ def gemini_scrub(text, cfg=None):
     Only the empty string is skipped.
     """
     text = str(text)
-    cfg = gemini_load() if cfg is None else cfg
-    vals = []
-    try:
-        vals.extend(provider_secret_values())
-    except Exception:
-        pass
-    for name in ("api_key", "board_key", "inbox_secret"):
+    if cfg is None:
+        vals=list(_scrub_cache())
+    else:
+        vals=[]
+        try: vals.extend(provider_secret_values())
+        except Exception: pass
+    for name in ("api_key", "board_key", "inbox_secret") if cfg else ():
         val = cfg.get(name)
         if val is None:
             continue
@@ -3212,6 +3896,20 @@ def gemini_danger_reason(cmd, timeout, cwd=""):
         ok, _ = command_allowed(judge, cmd, cwd, timeout)
     except Exception:
         return "الفحص نفسه فشل، فاتحسب خطير احتياطي"
+    # Sensitive reads a custom client may run still carry the warning:
+    # recursive/file-list findstr, content/clipboard/credential cmdlets,
+    # provider drives, a secret-looking path, a shadowed tool name.
+    low_cmd = (cmd or "").lower()
+    if re.search(r"\bfindstr\b[^|&;]*\s/[fgds]\b", low_cmd) \
+            or re.search(r"get-(content|clipboard|credential|"
+                         r"itemproperty|wmiobject|ciminstance|eventlog|"
+                         r"winevent|scheduledtask|localuser|variable)\b",
+                         low_cmd) \
+            or re.search(r"(?i)\b(env|hkcu|hklm|hkcr|hku|hkcc|registry|"
+                         r"variable|function|alias|cert|wsman):", cmd or "") \
+            or any(is_secret_path(tok) for tok in _tokens(cmd or "")) \
+            or _cwd_shadow(cmd, cwd):
+        return "على قايمة الأوامر الخطيرة في البرنامج: بيقرا محتوى أو أماكن حساسة"
     if ok:
         return ""
     low = (cmd or "").lower()
@@ -3227,16 +3925,25 @@ def gemini_danger_reason(cmd, timeout, cwd=""):
 def gemini_flag_danger(reqid, client, reason, sender):
     """Put the warning on a card admit() already made. True = it is there.
 
-    Like the folder restore in gemini_card(): fields added to the entry
-    after admit() created it; admit() itself is untouched.
+    Only a still-waiting card can take the warning: if the PC already
+    approved it in the gap since admit(), flagging it now would claim
+    a warning the approver never saw, so this returns False instead.
+    A repeat proposal that dedupes onto the same card keeps the first
+    requester in danger_by; a later sender never rewrites who asked.
     """
+    reason = str(reason or "")[:200]
+    sender = re.sub(r"[\x00-\x1f\x7f<>]", "", str(sender or ""))[:30]
     with APPROVE_LOCK:
         ent = APPROVALS.get(reqid)
         if not ent or ent.get("client") != (client.get("id") or ""):
             return False
-        ent["danger"] = reason[:200]
-        ent["danger_by"] = sender[:30]
-        return ent.get("danger") == reason[:200]
+        if ent.get("state") != "waiting":
+            return False
+        if ent.get("danger"):
+            return True               # first warning + danger_by stand
+        ent["danger"] = reason
+        ent["danger_by"] = sender
+        return ent.get("danger") == reason and bool(reason)
 
 
 def gemini_card(cmd, chosen, timeout, client, via):
@@ -3266,6 +3973,7 @@ def gemini_card(cmd, chosen, timeout, client, via):
     verdict, reqid, _ = admit(cmd, queue_dir, timeout, client, via)
     if verdict in ("ask", "approved") and reqid:
         restored = False
+        ent = None
         with APPROVE_LOCK:
             ent = APPROVALS.get(reqid)
             if ent and ent.get("client") == (client.get("id") or "") \
@@ -3286,6 +3994,9 @@ def gemini_card(cmd, chosen, timeout, client, via):
                       "restore to %s could not be verified; card left "
                       "standing, nothing ran" % (reqid, queue_dir, chosen))
                 return "restore-failed", reqid
+        else:
+            # admit() named a card we no longer hold: never report ask
+            return "restore-failed", reqid
     return verdict, reqid
 
 
@@ -3525,19 +4236,6 @@ def gemini_round():
                 GEMINI["mark"] = max(GEMINI["mark"], top)
     gemini_note("شغال — رد على %d رسالة" % len(batch))
 
-
-def gemini_loop():
-    # The PC may have no internet: Gemini/board calls happen on
-    # the phone only. The PC toggle is a relay request the phone reads from
-    # /api/status (gemini_relay) over the local USB/hotspot link; this loop
-    # must never call the board or the Gemini API from the PC.
-    while not SHUTTING_DOWN.is_set():
-        try:
-            pass
-        except Exception as exc:
-            # the name of the failure only: its text could hold an address with a key
-            err("gemini loop failed: %s" % type(exc).__name__)
-        SHUTTING_DOWN.wait(5)
 
 
 def gemini_public():
@@ -4042,14 +4740,6 @@ def inbox_round():
             INBOX["mark"] = (left["ts"] - 1) if left else max(INBOX["mark"], top)
     inbox_note("شغال — آخر قراية للوحة خلصت")
 
-def inbox_loop():
-    while not SHUTTING_DOWN.is_set():
-        try:
-            pass  # inbox/board also runs via the phone, not the offline PC
-        except Exception as exc:
-            err("inbox loop failed: %s" % type(exc).__name__)
-        SHUTTING_DOWN.wait(5)
-
 
 def inbox_public():
     """What the PC page may see. Never the secret."""
@@ -4129,23 +4819,34 @@ def mask_secret(value):
 def provider_timestamp(value):
     """updated_at as epoch milliseconds (the phone's format), or 0.
 
-    Accepts an int, a digit string, or an ISO timestamp, so a config
-    written by either side compares correctly for sync winning."""
+    Accepts an int, a digit string, or an ISO timestamp. Non-finite,
+    negative and absurd values never raise: far-future stamps clamp to
+    now+60s (the sync grace), so one bad clock cannot poison every
+    later stale check or 500 a route."""
+    cap = int(time.time() * 1000) + 60000
     if isinstance(value, bool):
         return 0
     if isinstance(value, (int, float)):
-        return int(value) if value > 0 else 0
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return cap if value and value > 0 else 0
+        if number != number or number in (float("inf"), float("-inf")):
+            return 0
+        if number <= 0:
+            return 0
+        return min(int(number), cap)
     if isinstance(value, str):
         text = value.strip()
         if re.match(r"^\d{1,20}$", text):
-            return int(text)
+            return min(int(text), cap)
         try:
             moment = datetime.datetime.fromisoformat(text)
-        except ValueError:
+            stamp = int(moment.timestamp() * 1000)
+        except (ValueError, OverflowError, OSError):
             return 0
-        return int(moment.timestamp() * 1000)
+        return min(stamp, cap) if stamp > 0 else 0
     return 0
-
 
 def is_masked_secret(value):
     """A hint (••••last4 / ***) is not a secret and must never replace one."""
@@ -4303,9 +5004,13 @@ def validate_provider_config(cfg, require_secrets=True):
 
 
 def _provider_text(data, field):
+    if field not in data:
+        return None
     val = data.get(field)
     if val is None:
-        return None
+        # Explicit JSON null is a blank value, not "keep the old one":
+        # {"allowed_chat_id": null} must clear/compare as "".
+        return ""
     if field == "allowed_chat_id" and isinstance(val, int) \
             and not isinstance(val, bool):
         return str(val)
@@ -4324,7 +5029,7 @@ def provider_merge(current, data, clear_keys=False, allow_secrets=True,
     if not isinstance(data, dict):
         raise ValueError("provider config must be an object")
     cfg = dict(current)
-    platform = _provider_text(data, "platform")
+    platform = _provider_text(data, "platform") or None
     switched = False
     if platform is not None:
         platform = platform.lower()
@@ -4376,6 +5081,7 @@ def provider_store(cfg, updated_at=None):
             json.dump(cfg, fh, ensure_ascii=False, indent=2)
             fh.write("\n")
         os.replace(tmp, PROVIDERS_PATH)
+        _scrub_invalidate()
     except Exception:
         try:
             os.remove(tmp)
@@ -4396,7 +5102,7 @@ def provider_update(data, clear_keys=False, allow_secrets=True,
                              allow_sync_flag=allow_sync_flag)
         cfg = provider_store(cfg, updated_at=updated_at)
     audit("#- PROVIDERS saved by=%s platform=%s api_key=%s bot_token=%s "
-          "sync_keys_with_phone=%s clear_keys=%s"
+          " sync_keys_with_phone=%s clear_keys=%s"
           % (who or "-", cfg["platform"],
              "set " + mask_secret(cfg["api_key"]) if cfg["api_key"] else "missing",
              "set " + mask_secret(cfg["bot_token"]) if cfg["bot_token"] else "missing",
@@ -4483,7 +5189,10 @@ _JSON_STR_FIELDS = ("name", "pair_id", "ask", "host", "client", "kind", "task", 
                     "board", "model", "cmd", "cwd", "via", "confirm", "at",
                     "every", "mode", "note", "request_id", "idempotency_key",
                     "platform", "bot_name", "bot_token", "base_url",
-                    "direction", "action", "agent", "source")
+                    "direction", "agent", "source")
+# "action" is deliberately not central: it is an object on
+# /api/visual/action and a string alias for direction on provider sync,
+# so each of those routes validates its own shape.
 _JSON_BOOL_FIELDS = ("approve", "ok", "sync_keys_with_phone", "clear_keys")
 _JSON_INT_FIELDS = ("minutes", "x", "y", "x2", "y2", "amount", "timeout", "cap", "inbox_mb", "step", "max_steps")
 
@@ -4695,6 +5404,15 @@ class Handler(BaseHTTPRequestHandler):
         # custom header, so both checks together close the hole
         return False
 
+    _upload_locks = {}
+    _upload_locks_guard = threading.Lock()
+
+    @classmethod
+    def _folder_lock(cls, folder):
+        with cls._upload_locks_guard:
+            return cls._upload_locks.setdefault(
+                os.path.realpath(folder), threading.Lock())
+
     def can_manage(self, client):
         """Only the PC itself, or a client with full rights, may change shared settings."""
         return client.get("id") == "local" or client.get("mode") == "full"
@@ -4728,12 +5446,21 @@ class Handler(BaseHTTPRequestHandler):
             name = "_" + name
         return name
 
-    def handle_upload(self, folder, client):
+    def handle_upload(self, folder, client, allow_replace=False):
+        # Serialize quota check + write per folder.
+        with self._folder_lock(folder):
+            self._handle_upload_locked(folder, client, allow_replace)
+
+    def _handle_upload_locked(self, folder, client, allow_replace=False):
         """Raw-stream upload: body is the file, X-Filename carries its name.
         Caller already resolved a paired client (token) or the PC itself.
         The file is created with O_EXCL under the first free name, so two
         uploads at once (or a planted link with that name) can never make
         one overwrite another file."""
+        if not client or not self.can_manage(client):
+            self.close_connection = True
+            self.send_json({"error": "read-only clients may not upload"}, 403)
+            return
         if self.headers.get("Transfer-Encoding"):
             self.close_connection = True
             self.send_json({"error": "chunked uploads are not accepted"}, 411)
@@ -4752,11 +5479,58 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "file too large", "max_mb": UPLOAD_MAX // (1024 * 1024)}, 413)
             return
         name = self._safe_name(self.headers.get("X-Filename") or "file")
+        replace = allow_replace and (self.headers.get("X-Replace") or "") == "1"
         os.makedirs(folder, exist_ok=True)
+        existing = os.path.join(folder, name)
+        if replace and (os.path.islink(existing)
+                        or getattr(os.path, "isjunction",
+                                   lambda _p: False)(existing)
+                        or os.path.isdir(existing)):
+            # A replace aimed at a link/junction/folder is a conflict,
+            # never a silent rename to name-2 and never a write-through.
+            self.close_connection = True
+            self.send_json({"error": "replace refused: link or folder"}, 409)
+            return
+        try:
+            # quota counts real files only; a planted link to a huge
+            # file elsewhere must not fill (or free) the quota
+            used = sum(os.path.getsize(os.path.join(folder, x))
+                       for x in os.listdir(folder)
+                       if os.path.isfile(os.path.join(folder, x))
+                       and not os.path.islink(os.path.join(folder, x)))
+        except Exception:
+            used = 0
+        if replace:
+            try:
+                if os.path.isfile(existing) and not os.path.islink(existing):
+                    used = max(0, used - os.path.getsize(existing))
+            except Exception:
+                pass
+        if used + length > 2 * 1024 * 1024 * 1024:
+            self.close_connection = True
+            self.send_json({"error": "folder quota full"}, 413)
+            return
         stem, ext = os.path.splitext(name)
         fh = None
         cand = name
-        for i in range(1, 1000):
+        tmp_dest = None
+        if replace:
+            cand = name
+            for _try in range(20):
+                tmp_dest = os.path.join(folder, ".tmp-" + secrets.token_hex(6))
+                try:
+                    fd = os.open(tmp_dest,
+                                 os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    fh = os.fdopen(fd, "wb")
+                    break
+                except FileExistsError:
+                    tmp_dest = None
+                    continue
+            if fh is None:
+                self.close_connection = True
+                self.send_json({"error": "could not create temp file"}, 409)
+                return
+        for i in range(1, 1000) if fh is None else ():
             cand = name if i == 1 else "%s-%d%s" % (stem, i, ext)
             try:
                 fd = os.open(os.path.join(folder, cand),
@@ -4769,7 +5543,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.send_json({"error": "no free file name"}, 409)
             return
-        dest = os.path.join(folder, cand)
+        dest = tmp_dest or os.path.join(folder, cand)
         got = 0
         try:
             with fh:
@@ -4798,22 +5572,62 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             self.send_json({"error": "upload cut short", "got": got, "want": length}, 400)
             return
+        if tmp_dest:
+            target = os.path.join(folder, name)
+            if os.path.islink(target) or os.path.isdir(target) \
+                    or getattr(os.path, "isjunction",
+                               lambda _p: False)(target):
+                # swapped for a link/folder while the body streamed in
+                try:
+                    os.remove(tmp_dest)
+                except Exception:
+                    pass
+                self.close_connection = True
+                self.send_json({"error": "replace refused: link"}, 409)
+                return
+            try:
+                os.replace(tmp_dest, target)
+            except Exception as exc:
+                err("upload replace failed", exc)
+                try:
+                    os.remove(tmp_dest)
+                except Exception:
+                    pass
+                self.close_connection = True
+                self.send_json({"error": "replace failed"}, 500)
+                return
         audit("#- UPLOAD %s (%d bytes) from %s" % (cand, got, client.get("name") or client.get("id")))
-        self.send_json({"ok": True, "name": cand, "size": got, "path": dest,
+        self.send_json({"ok": True, "name": cand, "size": got,
+                        "path": os.path.join(folder, cand),
                         "folder": os.path.basename(folder)})
 
-    def handle_files_list(self):
+    def handle_files_list(self, client=None):
+        if client is not None and not self.can_manage(client):
+            self.send_json({"error": "only a client with full rights may list files"}, 403)
+            return
         os.makedirs(FILES_DIR, exist_ok=True)
         rows = []
         for name in sorted(os.listdir(FILES_DIR))[:1000]:
+            if name.startswith(".tmp-"):
+                continue
             fp = os.path.join(FILES_DIR, name)
             if os.path.isfile(fp) and not os.path.islink(fp):
                 st = os.stat(fp)
                 rows.append({"name": name, "size": st.st_size, "mtime": int(st.st_mtime)})
         self.send_json({"ok": True, "files": rows, "folder": FILES_DIR})
 
-    def handle_files_download(self, query):
-        name = self._safe_name((query.get("name") or [""])[0])
+    def handle_files_download(self, query, client=None):
+        if client is not None and not self.can_manage(client):
+            self.send_json({"error": "only a client with full rights may download files"}, 403)
+            return
+        raw_name = (query.get("name") or [""])[0]
+        if os.path.basename(raw_name).startswith(".tmp-"):
+            self.send_json({"error": "not found"}, 404)
+            return
+        name = self._safe_name(raw_name)
+        if name.startswith(".tmp-"):
+            self.send_json({"error": "not found"}, 404)
+            return
         fp = os.path.join(FILES_DIR, name)
         if os.path.islink(fp) or not os.path.isfile(fp) \
                 or os.path.realpath(fp) != os.path.join(
@@ -4850,11 +5664,21 @@ class Handler(BaseHTTPRequestHandler):
         return bool(client) and client.get("id") == owner
 
     def handle_visual_request(self, client, data):
+        if not client or client.get("mode") != "full":
+            self.send_json({"error": "visual sessions need a client with full rights"}, 403)
+            return
         if self.is_local_client():
             self.send_json({"error": "اطلب جلسة التحكم من الموبايل، والموافقة من الكمبيوتر"}, 403)
             return
         task = _visual_clean_text(data.get("task") or "", VISUAL_TASK_MAX)
         mode = str(data.get("mode") or "guide").strip().lower()
+        source = str(data.get("source") or "typed").strip().lower()
+        if source not in ("typed", "voice"):
+            source = "typed"
+        voice_lang = str(data.get("voice_lang") or "").strip().lower()
+        voice_lang = {"ar-eg": "ar-EG", "en-us": "en-US"}.get(voice_lang, voice_lang)
+        if voice_lang not in ("ar-EG", "en-US", "auto", ""):
+            voice_lang = ""
         if not task:
             self.send_json({"error": "اكتب المهمة الأول"}, 400)
             return
@@ -4871,33 +5695,38 @@ class Handler(BaseHTTPRequestHandler):
             minutes = VISUAL_DEFAULT_MINUTES
         max_steps = max(1, min(max_steps, VISUAL_MAX_STEPS))
         minutes = max(1, min(minutes, VISUAL_MAX_MINUTES))
-        if SCREEN["on"]:
+        if _screen_on():
             self.send_json({"error": "مشاركة الشاشة شغالة — اقفلها الأول قبل جلسة التحكم"}, 409)
             return
         now = time.time()
+        busy = None
         with VISUAL_LOCK:
-            if VISUAL["state"] in ("waiting_approval", "running",
-                                   "waiting_confirmation"):
-                self.send_json({"error": "فيه جلسة تحكم شغالة أو مستنية موافقة",
-                                "visual": visual_public()}, 409)
-                return
-            session = secrets.token_hex(8)
-            VISUAL.update({
-                "state": "waiting_approval", "session": session,
-                "client_id": client.get("id") or "",
-                "client_name": client.get("name") or "جهاز",
-                "task": task, "mode": mode, "step": 0,
-                "max_steps": max_steps, "minutes": minutes,
-                "requested_at": now, "started_at": 0.0, "until": 0.0,
-                "last_activity": now, "last_action_at": 0.0,
-                "last_action": "", "log": [], "result": "", "error": "",
-                "pending": None,
-            })
-            VISUAL["generation"] += 1
-            _visual_log_locked("requested %s session, max %d steps"
-                               % (mode, max_steps))
-        audit("#- VISUAL requested session=%s client=%s mode=%s steps=%d minutes=%d task_chars=%d"
-              % (session, client.get("name") or client.get("id"), mode,
+            if VISUAL["state"] in ("waiting_approval", "running", "executing",
+                                   "waiting_confirmation", "approving"):
+                busy = _visual_public_locked()
+            else:
+                session = secrets.token_hex(8)
+                VISUAL.update({
+                    "state": "waiting_approval", "session": session,
+                    "client_id": client.get("id") or "",
+                    "client_name": client.get("name") or "جهاز",
+                    "task": task, "mode": mode, "source": source,
+                    "voice_lang": voice_lang, "step": 0,
+                    "max_steps": max_steps, "minutes": minutes,
+                    "requested_at": now, "started_at": 0.0, "until": 0.0,
+                    "last_activity": now, "last_action_at": 0.0,
+                    "last_action": "", "log": [], "result": "", "error": "",
+                    "pending": None, "screen_generation": 0,
+                })
+                VISUAL["generation"] += 1
+                _visual_log_locked("requested %s session, max %d steps"
+                                   % (mode, max_steps))
+        if busy is not None:
+            self.send_json({"error": "فيه جلسة تحكم شغالة أو مستنية موافقة",
+                            "visual": busy}, 409)
+            return
+        audit("#- VISUAL requested session=%s client=%s mode=%s source=%s steps=%d minutes=%d task_chars=%d"
+              % (session, client.get("name") or client.get("id"), mode, source,
                  max_steps, minutes, len(task)))
         self.send_json({"ok": True, "session": session,
                         "state": "waiting_approval", "mode": mode,
@@ -4914,58 +5743,121 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "approve must be true or false"}, 400)
             return
         now = time.time()
+        error = None
         with VISUAL_LOCK:
             if VISUAL["state"] != "waiting_approval" or \
                     not hmac.compare_digest(session, VISUAL["session"]):
-                self.send_json({"error": "طلب التحكم ده مش موجود أو اتقرر",
-                                "visual": visual_public()}, 409)
-                return
-            if now - VISUAL["requested_at"] > VISUAL_APPROVAL_TTL:
+                error = (409, {"error": "طلب التحكم ده مش موجود أو اتقرر",
+                               "visual": _visual_public_locked()})
+            elif now - VISUAL["requested_at"] > VISUAL_APPROVAL_TTL:
                 VISUAL["state"] = "error"
                 VISUAL["error"] = "طلب التحكم خلص وقته"
-                self.send_json({"error": VISUAL["error"],
-                                "visual": visual_public()}, 410)
-                return
-            client_id = VISUAL["client_id"]
-            client_name = VISUAL["client_name"]
-            mode = VISUAL["mode"]
-            minutes = VISUAL["minutes"]
+                VISUAL["generation"] += 1
+                error = (410, {"error": VISUAL["error"],
+                               "visual": _visual_public_locked()})
+            else:
+                client_id = VISUAL["client_id"]
+                client_name = VISUAL["client_name"]
+                mode = VISUAL["mode"]
+                minutes = VISUAL["minutes"]
+                generation = VISUAL["generation"]
+        if error:
+            self.send_json(error[1], error[0])
+            return
         with STATE_LOCK:
             target = next((c for c in STATE.get("clients", [])
                            if not c.get("revoked")
                            and c.get("id") == client_id), None)
         if approve and not target:
             visual_stop("client revoked", state="error",
-                        error="الجهاز اللي طلب التحكم مش مربوط دلوقتي",
-                        close_screen=False)
+                            error="الجهاز اللي طلب التحكم مش مربوط دلوقتي",
+                            close_screen=False, generation=generation, session=session)
             self.send_json({"error": "الجهاز اللي طلب التحكم مش مربوط دلوقتي"}, 409)
             return
         if not approve:
             with VISUAL_LOCK:
-                VISUAL["state"] = "stopped"
-                VISUAL["result"] = "الكمبيوتر رفض جلسة التحكم"
-                VISUAL["last_activity"] = now
-                VISUAL["generation"] += 1
-                _visual_log_locked("refused on PC")
+                if VISUAL["state"] != "waiting_approval" or \
+                        VISUAL["generation"] != generation or \
+                        not hmac.compare_digest(session, VISUAL["session"]):
+                    stale = _visual_public_locked()
+                else:
+                    stale = None
+                    VISUAL["state"] = "stopped"
+                    VISUAL["result"] = "الكمبيوتر رفض جلسة التحكم"
+                    VISUAL["last_activity"] = now
+                    VISUAL["generation"] += 1
+                    _visual_log_locked("refused on PC")
+            if stale is not None:
+                self.send_json({"error": "طلب التحكم ده مش موجود أو اتقرر",
+                                "visual": stale}, 409)
+                return
             audit("#- VISUAL refused session=%s mode=%s" % (session, mode))
             self.send_json({"ok": True, "state": "stopped",
                             "visual": visual_public()})
             return
-        with SCREEN_LOCK:
-            SCREEN.update({"on": True, "since": now,
-                           "until": now + minutes * 60,
-                           "by": client_name, "by_id": client_id,
-                           "control": mode == "drive", "frames": 0,
-                           "last_frame": now})
-            SCREEN_ASKS.pop(client_id, None)
+        # Atomic claim: waiting_approval -> approving under the lock, so a
+        # concurrent stop/request/decide cannot be overwritten below.
         with VISUAL_LOCK:
-            VISUAL["state"] = "running"
-            VISUAL["started_at"] = now
-            VISUAL["until"] = now + minutes * 60
-            VISUAL["last_activity"] = now
-            VISUAL["generation"] += 1
-            _visual_log_locked("approved on PC: %s for %d minutes"
-                               % (mode, minutes))
+            if VISUAL["state"] != "waiting_approval" or \
+                    VISUAL["generation"] != generation or \
+                    not hmac.compare_digest(session, VISUAL["session"]):
+                stale = _visual_public_locked()
+                claim_generation = None
+            else:
+                stale = None
+                VISUAL["state"] = "approving"
+                VISUAL["generation"] += 1
+                claim_generation = VISUAL["generation"]
+        if stale is not None:
+            self.send_json({"error": "طلب التحكم ده مش موجود أو اتقرر",
+                            "visual": stale}, 409)
+            return
+        screen_busy = False
+        with SCREEN_LOCK:
+            if SCREEN["on"]:
+                # a manual share won the race since the request; never
+                # overwrite it with this visual session
+                screen_busy = True
+                screen_generation = int(SCREEN.get("generation") or 0)
+            else:
+                SCREEN["generation"] = int(SCREEN.get("generation") or 0) + 1
+                screen_generation = SCREEN["generation"]
+                SCREEN.update({"on": True, "since": now,
+                               "until": now + minutes * 60,
+                               "by": client_name, "by_id": client_id,
+                               "control": mode == "drive", "frames": 0,
+                               "last_frame": now})
+                SCREEN_ASKS.pop(client_id, None)
+        if screen_busy:
+            visual_stop("screen already on", state="error",
+                        error="مشاركة الشاشة شغالة — اقفلها الأول",
+                        close_screen=False,
+                        generation=claim_generation, session=session)
+            self.send_json({"error": "مشاركة الشاشة شغالة — اقفلها الأول قبل جلسة التحكم",
+                            "visual": visual_public()}, 409)
+            return
+        with VISUAL_LOCK:
+            if VISUAL["state"] != "approving" or \
+                    VISUAL["generation"] != claim_generation or \
+                    not hmac.compare_digest(session, VISUAL["session"]):
+                stale = _visual_public_locked()
+            else:
+                stale = None
+                VISUAL["state"] = "running"
+                VISUAL["screen_generation"] = screen_generation
+                VISUAL["started_at"] = now
+                VISUAL["until"] = now + minutes * 60
+                VISUAL["last_activity"] = now
+                VISUAL["generation"] += 1
+                _visual_log_locked("approved on PC: %s for %d minutes"
+                                   % (mode, minutes))
+        if stale is not None:
+            # Stopped while approving: close only the screen we opened.
+            screen_close("visual approval superseded",
+                         generation=screen_generation)
+            self.send_json({"error": "طلب التحكم ده مش موجود أو اتقرر",
+                            "visual": stale}, 409)
+            return
         audit("#- VISUAL approved session=%s client=%s mode=%s minutes=%d"
               % (session, client_name, mode, minutes))
         self.send_json({"ok": True, "state": "running", "mode": mode,
@@ -4988,15 +5880,19 @@ class Handler(BaseHTTPRequestHandler):
             generation = VISUAL["generation"]
             last_action_at = VISUAL["last_action_at"]
             until = VISUAL["until"]
+            current_session = VISUAL["session"]
         if self.is_local_client() or not client or client.get("id") != owner:
             self.send_json({"error": "جلسة التحكم دي مش مفتوحة للجهاز ده"}, 403)
             return
-        if not hmac.compare_digest(session, VISUAL["session"]):
+        if not hmac.compare_digest(session, current_session):
             self.send_json({"error": "visual session mismatch"}, 409)
             return
-        if state == "waiting_confirmation":
+        if not isinstance(data.get("action"), dict):
+            self.send_json({"error": "action must be a JSON object"}, 400)
+            return
+        if state in ("waiting_confirmation", "executing"):
             self.send_json({"ok": True, "state": state, "executed": False,
-                            "note": "مستني تأكيد الكمبيوتر على الفعل اللي فات",
+                            "note": "مستني تأكيد/تنفيذ الفعل اللي فات على الكمبيوتر",
                             "visual": visual_public()})
             return
         if state != "running":
@@ -5004,7 +5900,7 @@ class Handler(BaseHTTPRequestHandler):
                             "state": state, "visual": visual_public()}, 409)
             return
         if until and now > until:
-            visual_stop("time is up", result="جلسة التحكم خلص وقتها")
+            visual_stop("time is up", result="جلسة التحكم خلص وقتها", generation=generation, session=session)
             self.send_json({"error": "جلسة التحكم خلص وقتها",
                             "state": "stopped"}, 410)
             return
@@ -5013,33 +5909,55 @@ class Handler(BaseHTTPRequestHandler):
                            409)
             return
         if step > max_steps:
-            visual_stop("max steps", result="وصلت لحد الخطوات")
+            visual_stop("max steps", result="وصلت لحد الخطوات", generation=generation, session=session)
             self.send_json({"error": "وصلت لحد الخطوات", "state": "stopped"},
                            409)
             return
         if last_action_at and now - last_action_at < VISUAL_MIN_ACTION_GAP:
             self.send_json({"error": "too fast", "retry_after": 0.3}, 429)
             return
+        claim_error = None
+        with VISUAL_LOCK:
+            if VISUAL["state"] != "running" or step != VISUAL["step"] + 1 \
+                    or VISUAL["generation"] != generation \
+                    or VISUAL["client_id"] != owner \
+                    or not hmac.compare_digest(session, VISUAL["session"]):
+                claim_error = VISUAL["step"] + 1
+            else:
+                VISUAL["step"] = step  # atomic claim: retries cannot re-execute
+                VISUAL["last_activity"] = now
+                VISUAL["last_action_at"] = now
+        if claim_error is not None:
+            self.send_json({"error": "duplicate or out-of-order step",
+                            "expected": claim_error}, 409)
+            return
         raw = data.get("action")
-        size = list(SCREEN.get("size") or (0, 0))
-        origin = list(SCREEN.get("origin") or (0, 0))
+        size, origin = _screen_geometry()
         if isinstance(raw, dict) and str(raw.get("type") or raw.get("action") or "").lower() in VISUAL_POINTER_ACTIONS \
                 and (not size or size[0] <= 0 or size[1] <= 0):
+            screen_snap = _screen_snapshot()
             shot, why = screen_shot(owner=False)
+            if shot is not None and not (
+                    _visual_current(generation, session)
+                    and _screen_still(screen_snap, owner_id=owner)):
+                self.send_json({"error": "visual session stopped",
+                                "state": "stopped"}, 409)
+                return
             if shot is None:
-                visual_stop("screenshot failed", state="error", error=why)
+                visual_stop("screenshot failed", state="error", error=why, generation=generation, session=session)
                 self.send_json({"error": why, "state": "error"}, 500)
                 return
-            size = list(SCREEN.get("size") or (0, 0))
-            origin = list(SCREEN.get("origin") or (0, 0))
+            size, origin = _screen_geometry()
         try:
             action = validate_visual_action(raw, size=size, origin=origin)
         except ValueError as exc:
             with VISUAL_LOCK:
-                VISUAL["step"] = step
-                VISUAL["last_activity"] = now
-                VISUAL["last_action_at"] = now
-                _visual_log_locked("step %d rejected: %s" % (step, exc))
+                if VISUAL["generation"] == generation and \
+                        hmac.compare_digest(session, VISUAL["session"]):
+                    VISUAL["step"] = step
+                    VISUAL["last_activity"] = now
+                    VISUAL["last_action_at"] = now
+                    _visual_log_locked("step %d rejected: %s" % (step, exc))
             audit("#- VISUAL rejected session=%s step=%d why=%s"
                   % (session, step, exc))
             self.send_json({"ok": False, "state": "running",
@@ -5052,13 +5970,16 @@ class Handler(BaseHTTPRequestHandler):
         kind = action["type"]
         if kind in ("done", "ask_user"):
             with VISUAL_LOCK:
-                VISUAL["step"] = step
-                VISUAL["last_activity"] = now
-                VISUAL["last_action_at"] = now
-                _visual_log_locked("step %d %s" % (step, summary))
+                if VISUAL["generation"] == generation and \
+                        hmac.compare_digest(session, VISUAL["session"]):
+                    VISUAL["step"] = step
+                    VISUAL["last_activity"] = now
+                    VISUAL["last_action_at"] = now
+                    _visual_log_locked("step %d %s" % (step, summary))
             audit("#- VISUAL %s session=%s step=%d" % (kind, session, step))
             out = visual_stop(kind, state=kind,
-                              result=action.get("message") or "")
+                              result=action.get("message") or "",
+                              generation=generation, session=session)
             self.send_json({"ok": True, "state": kind, "executed": False,
                             "step": step, "action": public,
                             "note": action.get("message") or "",
@@ -5066,16 +5987,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         if mode == "guide":
             with VISUAL_LOCK:
-                VISUAL["step"] = step
-                VISUAL["last_activity"] = now
-                VISUAL["last_action_at"] = now
-                _visual_log_locked("step %d GUIDE proposed %s" % (step, summary))
+                if VISUAL["generation"] == generation and \
+                        hmac.compare_digest(session, VISUAL["session"]):
+                    VISUAL["step"] = step
+                    VISUAL["last_activity"] = now
+                    VISUAL["last_action_at"] = now
+                    _visual_log_locked("step %d GUIDE proposed %s" % (step, summary))
             audit("#- VISUAL guide session=%s step=%d action=%s"
                   % (session, step, summary))
             state_out = "running"
             note = "Guide: ده اقتراح وتمييز بس، متنفذش"
             if step >= max_steps:
-                visual_stop("max steps", result="وصلت لحد الخطوات")
+                visual_stop("max steps", result="وصلت لحد الخطوات", generation=generation, session=session)
                 state_out = "stopped"
                 note += " — وصلت لحد الخطوات"
             self.send_json({"ok": True, "state": state_out,
@@ -5085,18 +6008,28 @@ class Handler(BaseHTTPRequestHandler):
             return
         needs, why = visual_action_needs_confirmation(action)
         if needs:
+            stale = False
             with VISUAL_LOCK:
-                VISUAL["step"] = step
-                VISUAL["state"] = "waiting_confirmation"
-                VISUAL["last_activity"] = now
-                VISUAL["last_action_at"] = now
-                VISUAL["pending"] = {
-                    "action": action, "public_action": public,
-                    "reason": why, "expires": now + VISUAL_CONFIRM_TTL,
-                    "step": step,
-                }
-                _visual_log_locked("step %d waiting PC confirmation: %s"
-                                   % (step, summary))
+                if VISUAL["generation"] != generation or \
+                        VISUAL["state"] != "running" or \
+                        not hmac.compare_digest(session, VISUAL["session"]):
+                    stale = True
+                else:
+                    VISUAL["step"] = step
+                    VISUAL["state"] = "waiting_confirmation"
+                    VISUAL["last_activity"] = now
+                    VISUAL["last_action_at"] = now
+                    VISUAL["pending"] = {
+                        "action": action, "public_action": public,
+                        "reason": why, "expires": now + VISUAL_CONFIRM_TTL,
+                        "step": step,
+                    }
+                    _visual_log_locked("step %d waiting PC confirmation: %s"
+                                       % (step, summary))
+            if stale:
+                self.send_json({"error": "visual session stopped",
+                                "state": "stopped"}, 409)
+                return
             audit("#- VISUAL confirmation needed session=%s step=%d action=%s why=%s"
                   % (session, step, summary, why))
             self.send_json({"ok": True, "state": "waiting_confirmation",
@@ -5105,18 +6038,32 @@ class Handler(BaseHTTPRequestHandler):
                             "note": "الفعل ده محتاج تأكيد مرة واحدة من الكمبيوتر",
                             "visual": visual_public()})
             return
+        snap = _screen_snapshot()
+        if not _screen_still(snap, owner_id=owner, need_control=True):
+            self.send_json({"error": "screen session stopped",
+                            "state": "stopped", "executed": False}, 409)
+            return
+        with VISUAL_LOCK:
+            if VISUAL["generation"] == generation and \
+                    VISUAL["state"] == "running" and \
+                    hmac.compare_digest(session, VISUAL["session"]):
+                VISUAL["state"] = "executing"
         ok, why = execute_visual_action(action, generation=generation)
         with VISUAL_LOCK:
-            VISUAL["step"] = step
-            VISUAL["last_activity"] = time.time()
-            VISUAL["last_action_at"] = time.time()
-            _visual_log_locked("step %d %s %s" % (
-                step, "executed" if ok else "failed", summary))
+            if VISUAL["generation"] == generation and \
+                    hmac.compare_digest(session, VISUAL["session"]):
+                if VISUAL["state"] == "executing":
+                    VISUAL["state"] = "running"
+                VISUAL["step"] = step
+                VISUAL["last_activity"] = time.time()
+                VISUAL["last_action_at"] = time.time()
+                _visual_log_locked("step %d %s %s" % (
+                    step, "executed" if ok else "failed", summary))
         audit("#- VISUAL drive session=%s step=%d action=%s ok=%s%s"
               % (session, step, summary, ok,
                  (" why=" + why) if why else ""))
         if not ok and "own window" not in why and "stopped" not in why:
-            visual_stop("input failed", state="error", error=why)
+            visual_stop("input failed", state="error", error=why, generation=generation, session=session)
             self.send_json({"ok": False, "state": "error",
                             "executed": False, "step": step,
                             "action": public, "error": why,
@@ -5125,7 +6072,7 @@ class Handler(BaseHTTPRequestHandler):
         state_out = "running"
         note = "اتنفذ" if ok else "ما اتنفذش: " + why
         if step >= max_steps:
-            visual_stop("max steps", result="وصلت لحد الخطوات")
+            visual_stop("max steps", result="وصلت لحد الخطوات", generation=generation, session=session)
             state_out = "stopped"
             note += " — وصلت لحد الخطوات"
         self.send_json({"ok": ok, "state": state_out, "executed": ok,
@@ -5143,52 +6090,80 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "approve must be true or false"}, 400)
             return
         now = time.time()
+        error = None
         with VISUAL_LOCK:
             pending = VISUAL.get("pending")
             if VISUAL["state"] != "waiting_confirmation" or not pending or \
                     not hmac.compare_digest(session, VISUAL["session"]):
-                self.send_json({"error": "مفيش فعل مستني تأكيد",
-                                "visual": visual_public()}, 409)
-                return
-            if now > pending.get("expires", now):
+                error = (409, {"error": "مفيش فعل مستني تأكيد",
+                               "visual": _visual_public_locked()})
+            elif now > pending.get("expires", now):
                 VISUAL["pending"] = None
-                VISUAL["state"] = "running"
+                VISUAL["state"] = "stopped" if (
+                    (VISUAL.get("until") and now > VISUAL["until"])
+                    or pending.get("step", 0) >= VISUAL.get(
+                        "max_steps", 0)) else "running"
                 VISUAL["last_activity"] = now
                 _visual_log_locked("confirmation timed out; not executed")
-                self.send_json({"error": "التأكيد خلص وقته والفعل متنفذش",
-                                "visual": visual_public()}, 410)
-                return
-            action = pending["action"]
-            step = pending["step"]
-            generation = VISUAL["generation"]
-            VISUAL["pending"] = None
-            VISUAL["state"] = "running"
-            VISUAL["last_activity"] = now
+                error = (410, {"error": "التأكيد خلص وقته والفعل متنفذش",
+                               "visual": _visual_public_locked()})
+            else:
+                # atomic claim of the pending action
+                action = pending["action"]
+                step = pending["step"]
+                generation = VISUAL["generation"]
+                VISUAL["pending"] = None
+                VISUAL["state"] = "executing" if approve else "running"
+                VISUAL["last_activity"] = now
+                max_steps = VISUAL.get("max_steps", 0)
+        if error:
+            self.send_json(error[1], error[0])
+            return
         summary = visual_action_summary(action)
         if not approve:
             with VISUAL_LOCK:
-                _visual_log_locked("step %d confirmation refused: %s"
-                                   % (step, summary))
+                if VISUAL["generation"] == generation and \
+                        hmac.compare_digest(session, VISUAL["session"]):
+                    _visual_log_locked("step %d confirmation refused: %s"
+                                       % (step, summary))
             audit("#- VISUAL confirmation refused session=%s step=%d action=%s"
                   % (session, step, summary))
             self.send_json({"ok": True, "state": "running",
                             "executed": False, "visual": visual_public()})
             return
+        with VISUAL_LOCK:
+            owner = VISUAL["client_id"]
+        snap = _screen_snapshot()
+        if not _screen_still(snap, owner_id=owner, need_control=True):
+            visual_stop("screen closed", generation=generation,
+                        session=session)
+            self.send_json({"error": "screen session stopped",
+                            "state": "stopped", "executed": False}, 409)
+            return
         ok, why = execute_visual_action(action, generation=generation)
         with VISUAL_LOCK:
-            VISUAL["last_activity"] = time.time()
-            VISUAL["last_action_at"] = time.time()
-            _visual_log_locked("step %d confirmed %s %s" % (
-                step, "executed" if ok else "failed", summary))
+            if VISUAL["generation"] == generation and \
+                    hmac.compare_digest(session, VISUAL["session"]):
+                if VISUAL["state"] == "executing":
+                    VISUAL["state"] = "running"
+                VISUAL["last_activity"] = time.time()
+                VISUAL["last_action_at"] = time.time()
+                _visual_log_locked("step %d confirmed %s %s" % (
+                    step, "executed" if ok else "failed", summary))
         audit("#- VISUAL confirmed session=%s step=%d action=%s ok=%s%s"
               % (session, step, summary, ok, (" why=" + why) if why else ""))
         if not ok and "own window" not in why and "stopped" not in why:
-            visual_stop("input failed", state="error", error=why)
+            visual_stop("input failed", state="error", error=why, generation=generation, session=session)
             self.send_json({"ok": False, "state": "error",
                             "executed": False, "error": why,
                             "visual": visual_public()}, 500)
             return
-        self.send_json({"ok": ok, "state": "running", "executed": ok,
+        state_out = "running"
+        if step >= max_steps:
+            visual_stop("max steps", result="وصلت لحد الخطوات",
+                        generation=generation, session=session)
+            state_out = "stopped"
+        self.send_json({"ok": ok, "state": state_out, "executed": ok,
                         "error": "" if ok else why,
                         "visual": visual_public()})
 
@@ -5197,6 +6172,7 @@ class Handler(BaseHTTPRequestHandler):
         with VISUAL_LOCK:
             current = VISUAL["session"]
             owner = VISUAL["client_id"]
+            generation = VISUAL["generation"]
         if session and current and not hmac.compare_digest(session, current):
             self.send_json({"error": "visual session mismatch"}, 409)
             return
@@ -5210,8 +6186,10 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_json({"error": "جلسة التحكم دي مش مفتوحة للجهاز ده"}, 403)
             return
-        out = visual_stop("stopped by %s" % who, result="اتوقفت")
-        self.send_json({"ok": True, "state": "stopped", "visual": out})
+        # stop exactly the session judged above, never a newer one
+        out = visual_stop("stopped by %s" % who, result="اتوقفت",
+                          generation=generation, session=current)
+        self.send_json({"ok": True, "state": out["state"], "visual": out})
 
     # -- provider / platform config --------------------------------------
     def _providers_reply(self, cfg=None, extra=None):
@@ -5244,7 +6222,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.local_action_allowed():
                 self.send_json({"error": "open the page from the PC"}, 403)
                 return
-            if SCREEN["on"]:
+            if _screen_on():
                 self.send_json({"error": "أوقف مشاركة الشاشة الأول"}, 403)
                 return
             if time.time() - LAST_INPUT[0] < 30:
@@ -5253,18 +6231,31 @@ class Handler(BaseHTTPRequestHandler):
                 return
             who = "PC page"
         else:
-            if not self.can_manage(client):
-                self.send_json(
-                    {"error": "this client may not change provider settings"},
-                    403)
-                return
-            who = client.get("name") or client.get("id") or "phone"
+            # C6: paired phones must use /sync (honors sync flag); direct
+            # POST could flip sync and pull withheld secrets.
+            self.send_json({"error": "provider settings change on the PC page only; use sync"},403)
+            return
         try:
             payload = provider_payload(data or {})
             clear = payload.get("clear_keys") is True \
                 or (data or {}).get("clear_keys") is True
+            current = provider_load()
+            offered_secret = any(
+                isinstance(payload.get(f), str) and payload.get(f).strip()
+                and not is_masked_secret(payload.get(f))
+                for f in PROVIDER_SECRET_FIELDS)
+            same_platform = (payload.get("platform") is None
+                             or str(payload.get("platform")).lower()
+                             == current.get("platform"))
+            # After clear_keys, saving non-secret fields (e.g. the sync
+            # toggle) must work while no secret is configured; a fresh
+            # platform switch still requires its secret.
+            require = not clear and not (
+                same_platform and not offered_secret
+                and not any(current.get(f) for f in PROVIDER_SECRET_FIELDS)
+                and current.get("platform") != "offline")
             cfg = provider_update(payload, clear_keys=clear,
-                                  require_secrets=not clear, who=who)
+                                  require_secrets=require, who=who)
         except ValueError as exc:
             self.send_json({"error": gemini_scrub(str(exc))}, 400)
             return
@@ -5276,18 +6267,15 @@ class Handler(BaseHTTPRequestHandler):
         self._providers_reply(cfg)
 
     def handle_providers_sync(self, client, data):
-        # Paired phone only (token + device headers, resolved by the
-        # caller), over the private link. The phone sends its fields at
-        # the top level and under "config", plus "source":"phone", and
-        # applies the winning config this reply carries under
-        # "config"/"provider". Raw secrets move only while the owner's
-        # stored sync_keys_with_phone is on (the phone likewise refuses
-        # to sync with its toggle off): with it off, replies carry
-        # masked hints and a push's secret fields are ignored. Masked
-        # secrets never overwrite real ones on either side. A push also
-        # cannot flip the sync flag itself, and a stale push (older
-        # updated_at than the PC's) loses to the PC config instead of
-        # overwriting it.
+        # Paired phone only, private link, full rights. Raw secrets move
+        # only while sync_keys_with_phone is on; with it off, replies carry
+        # masked hints, a push's secrets are ignored, and platform /
+        # base_url / allowed_chat_id changes are rejected whole (PC values
+        # kept, ignored fields flagged) so a push can never redirect the
+        # saved key to another endpoint or chat. A push cannot flip the
+        # sync flag, and a stale push loses to the PC config.
+        # Load/check/merge/reply-snapshot run atomically under
+        # PROVIDER_LOCK; only the send (and our audit line) happen outside.
         if not client or client.get("id") == "local" \
                 or self.is_local_client():
             self.send_json({"error": "paired phone only"}, 403)
@@ -5302,6 +6290,12 @@ class Handler(BaseHTTPRequestHandler):
                 {"error": "this client may not sync provider settings"}, 403)
             return
         data = data or {}
+        for field in ("direction", "action"):
+            if data.get(field) is not None \
+                    and not isinstance(data.get(field), str):
+                self.send_json(
+                    {"error": "%s must be text" % field}, 400)
+                return
         direction = str(data.get("direction") or data.get("action")
                         or "").strip().lower()
         has_config = any(k in data for k in ("config", "providers")) \
@@ -5312,67 +6306,126 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"error": "direction must be pull or push"}, 400)
             return
         who = client.get("name") or client.get("id") or "phone"
-        current = provider_load()
-        sync_on = current.get("sync_keys_with_phone") is True
+        code, out, audit_line = 200, None, None
+        with PROVIDER_LOCK:
+            current = provider_load()
+            sync_on = current.get("sync_keys_with_phone") is True
 
-        def reply(cfg, winner, extra):
-            winning = provider_sync_config(cfg, sync_on)
-            out = {"ok": True, "app": APP_NAME, "app_id": APP_ID,
-                   "version": VERSION, "direction": direction,
-                   "winner": winner, "config": winning,
-                   "provider": winning,
-                   "providers": provider_public(cfg),
-                   "secrets_included": bool(
-                       sync_on and any(cfg.get(f)
-                                       for f in PROVIDER_SECRET_FIELDS))}
-            out.update(extra)
-            self.send_json(out)
+            def snapshot(cfg, winner, extra):
+                winning = provider_sync_config(cfg, sync_on)
+                reply = {"ok": True, "app": APP_NAME, "app_id": APP_ID,
+                         "version": VERSION, "direction": direction,
+                         "winner": winner, "config": winning,
+                         "provider": winning,
+                         "providers": provider_public(cfg),
+                         "secrets_included": bool(
+                             sync_on and any(cfg.get(f)
+                                             for f in PROVIDER_SECRET_FIELDS))}
+                reply.update(extra)
+                return reply
 
-        if direction == "pull":
-            audit("#- PROVIDERS sync pull by=%s platform=%s secrets=%s"
-                  % (who, current["platform"],
-                     "included" if sync_on else "withheld (sync off)"))
-            reply(current, "pc", {})
-            return
-        try:
-            payload = provider_payload(data)
-        except ValueError as exc:
-            self.send_json({"error": gemini_scrub(str(exc))}, 400)
-            return
-        offered = any(isinstance(payload.get(f), str)
-                      and payload.get(f).strip()
-                      and not is_masked_secret(payload.get(f))
-                      for f in PROVIDER_SECRET_FIELDS)
-        incoming_at = provider_timestamp(
-            payload.get("updated_at", data.get("updated_at")))
-        current_at = provider_timestamp(current.get("updated_at"))
-        if incoming_at and current_at and incoming_at < current_at:
-            audit("#- PROVIDERS sync push by=%s stale (phone older than PC); "
-                  "PC config wins, secrets=%s"
-                  % (who, "included" if sync_on else "withheld (sync off)"))
-            reply(current, "pc", {"secrets_applied": False,
-                                  "secrets_ignored": bool(offered)})
-            return
-        try:
-            cfg = provider_update(
-                payload, allow_secrets=sync_on,
-                require_secrets=sync_on, allow_sync_flag=False, who=who,
-                updated_at=incoming_at)
-        except ValueError as exc:
-            self.send_json({"error": gemini_scrub(str(exc))}, 400)
-            return
-        except Exception as exc:
-            err("provider sync push could not be saved: %s"
-                % type(exc).__name__)
-            self.send_json({"error": "provider settings were not saved"}, 500)
-            return
-        audit("#- PROVIDERS sync push by=%s platform=%s secrets=%s"
-              % (who, cfg["platform"],
-                 "applied" if sync_on and offered else
-                 "ignored (sync off)" if offered else "none offered"))
-        reply(cfg, "phone",
-              {"secrets_applied": bool(sync_on and offered),
-               "secrets_ignored": bool(offered and not sync_on)})
+            if direction == "pull":
+                audit_line = ("#- PROVIDERS sync pull by=%s platform=%s "
+                              "secrets=%s"
+                              % (who, current["platform"],
+                                 "included" if sync_on
+                                 else "withheld (sync off)"))
+                out = snapshot(current, "pc", {})
+            else:
+                try:
+                    payload = provider_payload(data)
+                except ValueError as exc:
+                    code = 400
+                    out = {"error": gemini_scrub(str(exc))}
+                    payload = None
+                if payload is not None:
+                    offered = any(
+                        isinstance(payload.get(f), str)
+                        and payload.get(f).strip()
+                        and not is_masked_secret(payload.get(f))
+                        for f in PROVIDER_SECRET_FIELDS)
+                    incoming_at = provider_timestamp(
+                        payload.get("updated_at", data.get("updated_at")))
+                    current_at = provider_timestamp(
+                        current.get("updated_at"))
+                    ignored = []
+                    if not sync_on:
+                        incoming_platform = str(
+                            payload.get("platform") or "").strip().lower()
+                        if incoming_platform and incoming_platform != \
+                                current.get("platform"):
+                            ignored.append("platform")
+                        base = payload.get("base_url")
+                        if base is None:
+                            base = ""
+                        if isinstance(base, str) and base.strip() and \
+                                base.strip().rstrip("/") != \
+                                (current.get("base_url") or "").rstrip("/"):
+                            ignored.append("base_url")
+                        if "allowed_chat_id" in payload:
+                            chat = payload.get("allowed_chat_id")
+                            chat = "" if chat is None else \
+                                str(chat) if isinstance(chat, int) \
+                                and not isinstance(chat, bool) else \
+                                chat.strip() if isinstance(chat, str) else chat
+                            if chat != (current.get("allowed_chat_id") or ""):
+                                ignored.append("allowed_chat_id")
+                    if ignored:
+                        audit_line = ("#- PROVIDERS sync push by=%s %s "
+                                      "ignored (sync off); PC config wins"
+                                      % (who, ",".join(ignored)))
+                        extra = {"secrets_applied": False,
+                                 "secrets_ignored": bool(offered),
+                                 "ignored_fields": ignored}
+                        if "platform" in ignored:
+                            extra["platform_switch_ignored"] = True
+                        if "base_url" in ignored:
+                            extra["base_url_ignored"] = True
+                        if "allowed_chat_id" in ignored:
+                            extra["allowed_chat_id_ignored"] = True
+                        out = snapshot(current, "pc", extra)
+                    elif current_at and (not incoming_at
+                                         or incoming_at < current_at):
+                        audit_line = ("#- PROVIDERS sync push by=%s stale "
+                                      "(phone older than PC); PC config "
+                                      "wins, secrets=%s"
+                                      % (who, "included" if sync_on
+                                         else "withheld (sync off)"))
+                        out = snapshot(current, "pc",
+                                       {"secrets_applied": False,
+                                        "secrets_ignored": bool(offered)})
+                    else:
+                        try:
+                            cfg = provider_update(
+                                payload, allow_secrets=sync_on,
+                                require_secrets=sync_on,
+                                allow_sync_flag=False, who=who,
+                                updated_at=incoming_at)
+                        except ValueError as exc:
+                            code = 400
+                            out = {"error": gemini_scrub(str(exc))}
+                        except Exception as exc:
+                            err("provider sync push could not be saved: %s"
+                                % type(exc).__name__)
+                            code = 500
+                            out = {"error":
+                                   "provider settings were not saved"}
+                        else:
+                            audit_line = (
+                                "#- PROVIDERS sync push by=%s platform=%s "
+                                "secrets=%s"
+                                % (who, cfg["platform"],
+                                   "applied" if sync_on and offered else
+                                   "ignored (sync off)" if offered
+                                   else "none offered"))
+                            out = snapshot(
+                                cfg, "phone",
+                                {"secrets_applied": bool(sync_on and offered),
+                                 "secrets_ignored":
+                                     bool(offered and not sync_on)})
+        if audit_line:
+            audit(audit_line)
+        self.send_json(out, code)
 
     # -- routing ----------------------------------------------------------
     def do_GET(self):
@@ -5454,9 +6507,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"pending": pending, "clients": public_clients()})
             return
 
-        if SCREEN["on"] and SCREEN["control"] and self.is_local_client() \
-                and path not in ("/api/screen/stop", "/api/screen/control",
-                                 "/api/visual/status"):
+        if _screen_on_control() and self.is_local_client() \
+                and path not in ("/api/visual/status",):
             self.send_json({"error": "التحكم شغال — مفيش أوامر من الصفحة دلوقتي"}, 403)
             return
 
@@ -5473,11 +6525,11 @@ class Handler(BaseHTTPRequestHandler):
         self.touch_client(client)
 
         if path == "/api/files/list":
-            self.handle_files_list()
+            self.handle_files_list(client)
             return
 
         if path == "/api/files/download":
-            self.handle_files_download(query)
+            self.handle_files_download(query, client)
             return
 
         if path == "/api/clients":
@@ -5504,6 +6556,7 @@ class Handler(BaseHTTPRequestHandler):
             ask = (query.get("ask") or [""])[0]
             me = client or {}
             with WIFI_LOCK:
+                _wifi_prune_locked()
                 row = WIFI_ASKS.get(ask)
                 if not row or row["client"] != me.get("id"):
                     self.send_json({"error": "مفيش طلب بالرقم ده"}, 404)
@@ -5514,17 +6567,24 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/screen":
-            if not SCREEN["on"]:
+            snap = _screen_snapshot()
+            if not snap["on"]:
                 self.send_json({"error": "sharing is off", "on": False}, 403)
                 return
             if self.is_local_client():
                 if not self.local_action_allowed():
                     self.send_json({"error": "open the page from the PC"}, 403)
                     return
-            elif (client or {}).get("id") != SCREEN["by_id"]:
+                owner_id = None
+            elif (client or {}).get("id") != snap["by_id"]:
                 self.send_json({"error": "this session was not opened for you"}, 403)
                 return
+            else:
+                owner_id = snap["by_id"]
             data, why = screen_shot(owner=(not self.is_local_client()))
+            if not _screen_still(snap, owner_id=owner_id):
+                self.send_json({"error": "sharing stopped", "on": False}, 403)
+                return
             if data is None:
                 self.send_json({"error": why, "on": True}, 500)
                 return
@@ -5537,9 +6597,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             now = time.time()
             with WIFI_LOCK:
-                for k in [k for k, v in WIFI_ASKS.items()
-                          if now - v["at"] > 900 and v["state"] == "waiting"]:
-                    WIFI_ASKS.pop(k, None)
+                _wifi_prune_locked(now)
                 rows = [{"ask": k, "name": v["name"], "client": v["client"],
                          "at": int(v["at"]), "state": v["state"]}
                         for k, v in WIFI_ASKS.items() if v["state"] == "waiting"]
@@ -5601,19 +6659,29 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if not self.is_local_client():
                 with VISUAL_LOCK:
-                    if VISUAL["state"] in ("waiting_approval", "running",
+                    if VISUAL["state"] in ("waiting_approval", "running", "executing",
                                            "waiting_confirmation"):
                         VISUAL["last_activity"] = time.time()
-                if SCREEN["on"] and client.get("id") == SCREEN["by_id"]:
+                if _screen_on() and client.get("id") == _screen_by_id():
                     with SCREEN_LOCK:
                         SCREEN["last_frame"] = time.time()
-            self.send_json({"ok": True, "visual": visual_public()})
+            self.send_json({"ok": True, "visual": visual_public(),
+                            "screen_control": bool(_screen_on_control())})
             return
 
         if path == "/api/status":
-            if SCREEN["on"] and client.get("id") == SCREEN["by_id"]:
+            if _screen_on() and client.get("id") == _screen_by_id():
                 with SCREEN_LOCK:
                     SCREEN["last_frame"] = time.time()
+            screen_pub = _screen_public()
+            visual_pub = visual_public()
+            is_local = self.is_local_client()
+            if not is_local and client.get("id") != screen_pub.get("by_id"):
+                screen_pub = {"on": bool(screen_pub.get("on"))}
+            if not is_local and client.get("id") != visual_pub.get("client_id"):
+                visual_pub = {"on": visual_pub.get("state") in (
+                    "waiting_approval", "approving", "running", "executing",
+                    "waiting_confirmation")}
             with JOBS_LOCK:
                 running = sum(1 for j in JOBS.values() if j["status"] == "running")
                 total = len(JOBS)
@@ -5634,26 +6702,28 @@ class Handler(BaseHTTPRequestHandler):
                 "adb": dict(ADB_STATE),
                 "gemini_relay": {"on": GEMINI["on"], "via": "phone"},
                 "inbox_relay": {"on": INBOX["on"], "via": "phone"},
-                "screen": {"on": SCREEN["on"], "by": SCREEN["by"],
-                           "last_frame_age": (int(time.time() - SCREEN["last_frame"])
-                                              if SCREEN["last_frame"] else -1),
-                           "by_id": SCREEN["by_id"], "control": SCREEN["control"],
-                           "frames": SCREEN["frames"],
-                           "until": int(SCREEN["until"]) if SCREEN["on"] else 0,
-                           "left": max(0, int(SCREEN["until"] - time.time())) if SCREEN["on"] else 0},
-                "visual": visual_public(),
+                "screen": screen_pub,
+                "visual": visual_pub,
                 "disabled": os.path.exists(DISABLED_FLAG),
             })
             return
 
         if path == "/api/cmds":
+            if not self.can_manage(client):
+                self.send_json({"error": "only a client with full rights may see this"}, 403)
+                return
             with STATE_LOCK:
-                self.send_json({"cmds": STATE.get("cmds", [])})
+                cmds = [dict(c) for c in STATE.get("cmds", [])]
+            self.send_json({"cmds": cmds})
             return
 
         if path == "/api/schedule":
+            if not self.can_manage(client):
+                self.send_json({"error": "only a client with full rights may see this"}, 403)
+                return
             with STATE_LOCK:
-                self.send_json({"schedule": STATE.get("schedule", [])})
+                schedule = [dict(c) for c in STATE.get("schedule", [])]
+            self.send_json({"schedule": schedule})
             return
 
         if path == "/api/version":
@@ -5665,7 +6735,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "open this on the PC"}, 403)
                 return
             try:
-                el = min(int((query.get("limit") or ["300"])[0]), 2000)
+                el = max(0, min(int((query.get("limit") or ["300"])[0]), 2000))
             except ValueError:
                 el = 300
             self.send_json({"lines": read_errors(el),
@@ -5679,7 +6749,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "the PC page only"}, 403)
                 return
             try:
-                limit = min(int((query.get("limit") or ["200"])[0]), 1000)
+                limit = max(0, min(int((query.get("limit") or ["200"])[0]), 1000))
             except ValueError:
                 limit = 200
             self.send_json({"lines": read_audit(limit)})
@@ -5762,6 +6832,16 @@ class Handler(BaseHTTPRequestHandler):
                 return
             ask = secrets.token_hex(6)
             with WIFI_LOCK:
+                _wifi_prune_locked()
+                waiting = [v for v in WIFI_ASKS.values()
+                           if v["state"] == "waiting"]
+                mine = [v for v in waiting if v["client"] == who.get("id")]
+                if len(mine) >= WIFI_MAX_PER_CLIENT \
+                        or len(waiting) >= WIFI_MAX_TOTAL:
+                    self.send_json(
+                        {"error": "فيه طلبات واي فاي مستنية كتير — استنى الرد عليها الأول"},
+                        429)
+                    return
                 WIFI_ASKS[ask] = {"client": who.get("id"), "name": who.get("name") or "جهاز",
                                   "at": time.time(), "state": "waiting", "host": "",
                                   "port": STATE.get("port"), "note": ""}
@@ -5771,15 +6851,20 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/adb/on":
-            # Only the PC page (page token checked above) or a paired client.
-            # A phone that is not paired yet is served by the opening window:
-            # the program watches the cable for the first 15 minutes after it
-            # starts, so pairing over USB works without a chicken-and-egg.
-            if not self.is_local_client() and not self.resolve_client():
-                self.send_json({"error": "not paired",
-                                "note": "وصّل الكابل: البرنامج بيراقب الكابل أول ١٥ دقيقة بعد التشغيل",
-                                "state": dict(ADB_STATE)}, 401)
-                return
+            # Only the PC page (page token checked above) or a paired
+            # client with full rights. A phone that is not paired yet is
+            # served by the opening window: the program watches the cable
+            # for the first 15 minutes after it starts.
+            if not self.is_local_client():
+                caller = self.resolve_client()
+                if not caller:
+                    self.send_json({"error": "not paired",
+                                    "note": "وصّل الكابل: البرنامج بيراقب الكابل أول ١٥ دقيقة بعد التشغيل",
+                                    "state": dict(ADB_STATE)}, 401)
+                    return
+                if caller.get("mode") != "full":
+                    self.send_json({"error": "adb needs a client with full rights"}, 403)
+                    return
             adb_arm()
             self.send_json({"ok": True, "adb": True,
                             "note": "بندوّر على الموبايل على الكابل",
@@ -5787,10 +6872,15 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/adb/off":
-            # same callers as /api/adb/on; closing asks for nothing more
-            if not self.is_local_client() and not self.resolve_client():
-                self.send_json({"error": "not paired"}, 401)
-                return
+            # same callers as /api/adb/on: PC page or full-rights client
+            if not self.is_local_client():
+                caller = self.resolve_client()
+                if not caller:
+                    self.send_json({"error": "not paired"}, 401)
+                    return
+                if caller.get("mode") != "full":
+                    self.send_json({"error": "adb needs a client with full rights"}, 403)
+                    return
             adb_disarm()
             self.send_json({"ok": True, "adb": False, "note": "وضع USB اتقفل"})
             return
@@ -5803,7 +6893,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/pair/decide":
-            if SCREEN["on"] and SCREEN["control"]:
+            if _screen_on_control():
                 self.send_json({"error": "التحكم شغال — مفيش موافقة على ربط دلوقتي"}, 403)
                 return
             if self.is_local_client() and not self.local_action_allowed():
@@ -5819,9 +6909,10 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_pair_decide(data.get("pair_id") or "", data["approve"])
             return
 
-        if SCREEN["on"] and SCREEN["control"] and self.is_local_client() \
+        if _screen_on_control() and self.is_local_client() \
                 and path not in ("/api/screen/stop", "/api/screen/control",
-                                 "/api/visual/stop", "/api/visual/confirm"):
+                                 "/api/visual/stop", "/api/visual/confirm",
+                                 "/api/stop", "/api/clients/revoke"):
             self.send_json({"error": "التحكم شغال — مفيش أوامر من الصفحة دلوقتي"}, 403)
             return
 
@@ -5863,10 +6954,13 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/files/upload":
-            self.handle_upload(FILES_DIR, client)
+            self.handle_upload(FILES_DIR, client, allow_replace=True)
             return
 
         if path == "/api/screen/ask":
+            if client.get("mode") != "full":
+                self.send_json({"error": "screen sessions need a client with full rights"}, 403)
+                return
             with SCREEN_LOCK:
                 SCREEN_ASKS[client.get("id")] = {"name": client.get("name") or "جهاز",
                                                  "at": time.time()}
@@ -5883,9 +6977,14 @@ class Handler(BaseHTTPRequestHandler):
             ask = (data.get("ask") or "").strip()
             yes = bool(data.get("ok"))
             with WIFI_LOCK:
+                _wifi_prune_locked()
                 row = WIFI_ASKS.get(ask)
                 if not row:
                     self.send_json({"error": "الطلب ده انتهى"}, 404)
+                    return
+                if row["state"] != "waiting":
+                    self.send_json({"error": "الطلب ده اترد عليه خلاص",
+                                    "state": row["state"]}, 409)
                     return
                 if not yes:
                     row.update({"state": "no", "note": "الكمبيوتر رفض الطلب"})
@@ -5944,6 +7043,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "فيه جلسة تحكم بصري — اقفلها الأول"}, 409)
                 return
             with SCREEN_LOCK:
+                SCREEN["generation"] = int(SCREEN.get("generation") or 0) + 1
                 SCREEN.update({"on": True, "since": time.time(),
                                "until": time.time() + minutes * 60,
                                "by": target.get("name") or want, "by_id": want,
@@ -5958,30 +7058,33 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/screen/stop":
+            snap = _screen_snapshot()
             if self.is_local_client():
                 if not self.local_action_allowed():
                     self.send_json({"error": "open the page from the PC"}, 403)
                     return
-            elif client.get("id") != SCREEN["by_id"]:
+            elif client.get("id") != snap["by_id"]:
                 self.send_json({"error": "this session was not opened for you"}, 403)
                 return
-            screen_close("stopped by %s" % (client.get("name") or "PC"))
+            screen_close("stopped by %s" % (client.get("name") or "PC"),
+                         generation=snap["generation"] if snap["on"] else None)
             self.send_json({"ok": True, "on": False})
             return
 
         if path == "/api/input":
-            if not SCREEN["on"]:
+            snap = _screen_snapshot()
+            if not snap["on"]:
                 self.send_json({"error": "sharing is off"}, 403)
                 return
-            if client.get("id") != SCREEN["by_id"]:
+            if client.get("id") != snap["by_id"]:
                 self.send_json({"error": "this session was not opened for you"}, 403)
                 return
-            if not SCREEN["control"]:
+            if not snap["control"]:
                 self.send_json({"error": CONTROL_NOTE, "control": False}, 403)
                 return
             with VISUAL_LOCK:
-                if VISUAL["state"] == "waiting_confirmation":
-                    self.send_json({"error": "فيه فعل مستني تأكيد الكمبيوتر — اللمس اليدوي واقف دلوقتي"}, 409)
+                if VISUAL["state"] in ("waiting_confirmation", "executing"):
+                    self.send_json({"error": "فيه فعل مستني تأكيد/بيتنفذ على الكمبيوتر — اللمس اليدوي واقف دلوقتي"}, 409)
                     return
             if not input_allowed_now():
                 self.send_json({"error": "too many clicks at once"}, 429)
@@ -5991,13 +7094,18 @@ class Handler(BaseHTTPRequestHandler):
             if kind not in INPUT_KINDS:
                 self.send_json({"error": "input kind is not allowlisted"}, 400)
                 return
+            if not _screen_still(snap, owner_id=client.get("id"),
+                                 need_control=True):
+                self.send_json({"error": "sharing stopped"}, 403)
+                return
             LAST_INPUT[0] = time.time()
             ok, why = screen_input(
                 kind, int(data.get("x") or 0), int(data.get("y") or 0),
                 int(data.get("amount") or 0),
                 str(data.get("button") or "left"),
                 int(data["x2"]) if data.get("x2") not in (None, "") else None,
-                int(data["y2"]) if data.get("y2") not in (None, "") else None)
+                int(data["y2"]) if data.get("y2") not in (None, "") else None,
+                owner_id=client.get("id"), generation=snap["generation"])
             audit("#- INPUT manual client=%s kind=%s ok=%s" %
                   (client.get("name") or client.get("id"), kind, ok))
             if not ok:
@@ -6030,13 +7138,13 @@ class Handler(BaseHTTPRequestHandler):
             if not self.is_local_client():
                 self.send_json({"error": "agree or refuse from the PC page only"}, 403)
                 return
-            if SCREEN["on"] and SCREEN["control"]:
+            if _screen_on_control():
                 self.send_json({"error": "التحكم شغال — مفيش موافقة على أوامر دلوقتي"}, 403)
                 return
             if time.time() - LAST_INPUT[0] < 30:
                 self.send_json({"error": "الموافقة لازم تكون من إيد حد قاعد على الكمبيوتر نفسه"}, 403)
                 return
-            if SCREEN["on"]:
+            if _screen_on():
                 self.send_json({"error": "أوقف مشاركة الشاشة الأول، وبعدين وافق من الكمبيوتر"},
                                403)
                 return
@@ -6094,7 +7202,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.is_local_client():
                 self.send_json({"error": "from the PC page only"}, 403)
                 return
-            if SCREEN["on"]:
+            if _screen_on():
                 self.send_json({"error": "أوقف مشاركة الشاشة الأول"}, 403)
                 return
             if time.time() - LAST_INPUT[0] < 30:
@@ -6324,7 +7432,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json({"error": "this client may not stop jobs"}, 403)
                     return
                 owner = snap.get("client_id")
-                if owner not in (client.get("id"), None, "scheduler"):
+                if owner != client.get("id"):
+                    # scheduler/None-owned jobs are local-only to kill
                     self.send_json({"error": "that job belongs to another client"}, 403)
                     return
             if snap["status"] != "running":
@@ -6532,19 +7641,24 @@ class Handler(BaseHTTPRequestHandler):
                 for key in [k for k in SCREEN_ASKS if k in target_ids]:
                     SCREEN_ASKS.pop(key, None)
                 screen_for_revoked = SCREEN["on"] and SCREEN["by_id"] in target_ids
+                screen_generation = int(SCREEN.get("generation") or 0)
             with WIFI_LOCK:
                 for key in [k for k, v in WIFI_ASKS.items()
                             if v.get("client") in target_ids]:
                     WIFI_ASKS.pop(key, None)
             with VISUAL_LOCK:
                 visual_for_revoked = VISUAL["client_id"] in target_ids and \
-                    VISUAL["state"] in ("waiting_approval", "running",
-                                        "waiting_confirmation")
+                    VISUAL["state"] in ("waiting_approval", "approving",
+                                        "running", "executing", "waiting_confirmation")
+                visual_generation = VISUAL["generation"]
+                visual_session = VISUAL["session"]
             if visual_for_revoked:
                 visual_stop("client revoked", state="stopped",
-                            result="الجهاز اتلغى ربطه")
+                            result="الجهاز اتلغى ربطه",
+                            generation=visual_generation,
+                            session=visual_session)
             elif screen_for_revoked:
-                screen_close("client revoked")
+                screen_close("client revoked", generation=screen_generation)
             with JOBS_LOCK:
                 running = [j for j in JOBS.values()
                            if j.get("client_id") in target_ids
@@ -6926,6 +8040,7 @@ def dedupe_clients():
             key = ((c.get("name") or ""), (c.get("last_ip") or ""))
             if key in seen:
                 c["revoked"] = True
+                c["token_sha"] = ""
                 changed = True
                 audit("client: revoked duplicate %s (%s)" % (c.get("name"), c.get("id")))
             else:
@@ -7036,7 +8151,7 @@ def main(argv):
     threading.Thread(target=screen_tick, daemon=True).start()
     # Intentionally disabled: the PC is offline. Gemini/board/inbox work is
     # relayed by the phone (gemini_relay/inbox_relay flags + routes remain),
-    # so gemini_loop/inbox_loop threads would only idle on this PC.
+    # so no Gemini/inbox loop threads run on this PC.
 
     try:
         httpd.serve_forever(poll_interval=0.5)

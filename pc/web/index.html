@@ -45,7 +45,7 @@ border-radius:12px;padding:9px 18px;font-size:14px;cursor:pointer}
 button.danger{background:var(--bad);color:#fff;border:0;border-radius:12px;
 padding:9px 18px;font-size:14px;cursor:pointer}
 input,select,textarea{background:var(--card2);color:var(--txt);border:1px solid var(--line);
-border-radius:12px;padding:10px 14px;font-size:14px}
+border-radius:12px;padding:10px 14px;font-size:16px;max-width:100%}
 textarea{width:100%;min-height:70px}
 pre{background:#0a0f1c;border:1px solid var(--line);border-radius:12px;padding:12px;
 overflow:auto;direction:ltr;text-align:left;font-size:13px;white-space:pre-wrap}
@@ -64,6 +64,25 @@ text-align:right;font-size:14px}
 .msg b{color:var(--accent)}
 a{color:var(--accent)}
 button:disabled{opacity:.55;cursor:wait}
+:focus-visible{outline:3px solid var(--warn);outline-offset:2px}
+.switch:focus-visible{outline:3px solid var(--warn);outline-offset:2px}
+fieldset{border:0;margin:0;padding:0;min-width:0}
+fieldset:disabled{opacity:.65}
+.msg,.visual-task{overflow-wrap:anywhere}
+@media (prefers-reduced-motion:reduce){
+*,*::before,*::after{animation:none!important;transition:none!important;
+scroll-behavior:auto!important}}
+@media (max-width:640px){
+.topbar{position:static}
+header,nav{padding-inline:10px}
+main{padding:12px 10px 32px}
+.header-left,.header-right{max-width:100%}
+.header-right{margin-inline-start:0}
+button.global-stop{max-width:100%}
+.row>*{max-width:100%}
+table{display:block;overflow-x:auto}
+pre{max-width:100%}
+}
 .pill.alert{border-color:var(--warn);color:var(--warn)}
 .pill.live{border-color:var(--bad);color:#fca5a5}
 .warnbox{background:#2a2110;border:1px solid var(--warn);border-radius:14px;
@@ -78,7 +97,7 @@ pre.visual-log{direction:rtl;text-align:right;max-height:220px}
 button.visual-stop{width:100%;padding:15px;font-size:17px;font-weight:700;margin-top:12px}
 .field{margin:12px 0}.field label{display:block;margin-bottom:6px;font-size:14px}
 .field input,.field select{width:100%;max-width:560px}
-.field .row input{flex:1;min-width:220px}
+.field .row input{flex:1;min-width:min(220px,100%)}
 .hint{color:var(--dim);font-size:13px;margin-top:5px}
 #screenMode.drive{border-color:var(--bad);color:#fca5a5}
 .card.visual-alert{border:3px solid var(--warn);background:#2a2110;
@@ -95,7 +114,7 @@ padding:13px 24px;font-size:16px;font-weight:800}
 <header>
   <div class="header-left">
     <h1 id="appName">🌉 Bridge Control</h1>
-    <span class="pill" id="appVersion">v1.74.0</span>
+    <span class="pill" id="appVersion">v1.75.6</span>
     <span class="pill"><span id="connDot" class="dot"></span> <b id="connTxt">…</b></span>
     <span class="pill">📱 الأجهزة المربوطة: <b id="clientsN">0</b></span>
     <span class="pill"><span id="screenDot" class="dot"></span>
@@ -112,7 +131,7 @@ padding:13px 24px;font-size:16px;font-weight:800}
   <button data-tab="cmds">⌨️ أوامر وموافقات <span id="apprBadge" class="badge" hidden>0</span></button>
   <button data-tab="files">📁 تبادل ملفات</button>
   <button data-tab="setup">🔗 ربط وإعدادات <span id="pairBadge" class="badge" hidden>0</span></button>
-  <button data-tab="providers">🔑 المنصة والمفاتيح Platform &amp; Keys</button>
+  <button data-tab="providers">🔑 المنصة والمفاتيح Platform &amp; Keys <span id="provBadge" class="badge" hidden>●</span></button>
 </nav>
 </div>
 <main>
@@ -120,9 +139,9 @@ padding:13px 24px;font-size:16px;font-weight:800}
 <section id="tab-chat" class="active">
   <div class="card"><h2>💬 الشات والوكلاء</h2>
     <div class="row">
-      <label>جيميناي</label>
+      <label>جيميناي (طلب قديم للموبايل — Legacy relay request)</label>
       <input type="checkbox" id="gemToggle" class="switch">
-      <span class="dim" id="gemNote">بيشتغل من الموبايل — الكمبيوتر أوفلاين ومش محتاج مفاتيح</span>
+      <span class="dim" id="gemNote">طلب قديم: بيطلب من الموبايل يشغّل الوكيل الذكي — مش بيغيّر منصة Offline/Telegram المحفوظة على الموبايل. Legacy: asks the phone to enable its AI agent; does not override the phone Offline/Telegram platform.</span>
     </div>
     <div id="chatLog"><p class="dim">جيميناي واللوحة عن طريق الموبايل (الكمبيوتر مالوش إنترنت)؛ هنا حالة الطلب وآخر نشاط.</p></div>
   </div>
@@ -131,7 +150,7 @@ padding:13px 24px;font-size:16px;font-weight:800}
   </div>
   <div class="card"><h2>🖥 مشاركة الشاشة Screen sharing</h2>
     <div class="row">
-      <select id="screenClient"></select>
+      <select id="screenClient" aria-label="الجهاز المربوط لمشاركة الشاشة Screen-sharing client"></select>
       <select id="screenMode" aria-label="وضع مشاركة الشاشة Screen mode">
         <option value="watch" selected>مشاهدة فقط Watch — من غير تنفيذ</option>
         <option value="guide">إرشاد Guide — اقتراحات فقط، من غير تنفيذ</option>
@@ -150,7 +169,7 @@ padding:13px 24px;font-size:16px;font-weight:800}
     <div id="approvals"><p class="dim">مفيش موافقات مستنية.</p></div>
   </div>
   <div class="card"><h2>⌨️ تنفيذ أمر على الكمبيوتر</h2>
-    <textarea id="cmdBox" dir="ltr" placeholder="dir C:\"></textarea>
+    <textarea id="cmdBox" dir="ltr" aria-label="الأمر اللي هيتنفذ على الكمبيوتر Command to run on the PC" placeholder="dir C:\"></textarea>
     <div class="row" style="margin-top:10px">
       <button class="act" id="execBtn" onclick="execCmd()">نفّذ</button>
       <button class="ghost" onclick="document.getElementById('cmdBox').value=''">مسح</button>
@@ -165,8 +184,8 @@ padding:13px 24px;font-size:16px;font-weight:800}
 <section id="tab-files">
   <div class="card"><h2>📁 تبادل ملفات مع الموبايل</h2>
     <div class="row">
-      <input type="file" id="filePick">
-      <button class="act" onclick="uploadFile()">⬆ ارفع للكمبيوتر</button>
+      <input type="file" id="filePick" aria-label="اختيار ملف للرفع Choose a file to upload">
+      <button class="act" id="uploadBtn" onclick="uploadFile()">⬆ ارفع للكمبيوتر</button>
       <button class="ghost" onclick="loadFiles()">🔄 تحديث القايمة</button>
       <span class="dim" id="filesNote"></span>
     </div>
@@ -182,6 +201,7 @@ padding:13px 24px;font-size:16px;font-weight:800}
     مش بيظهر تاني أبدًا — بيظهر تلميح بس (•••• وآخر ٤). سيب خانة المفتاح فاضية
     عشان المحفوظ يفضل زي ما هو. Choose a platform and enter its key on this PC.
     A saved key is never shown again, only a hint; leave the key blank to keep it.</p>
+    <fieldset id="provFieldset">
     <div class="field"><label for="provPlatform">المنصة Platform</label>
       <select id="provPlatform">
         <option value="offline">Offline — أوفلاين (من غير منصة)</option>
@@ -210,19 +230,20 @@ padding:13px 24px;font-size:16px;font-weight:800}
       <div class="row">
         <input id="provApiKey" type="password" dir="ltr" autocomplete="new-password"
           placeholder="الصق المفتاح هنا — Paste the key here">
-        <button class="ghost" type="button" data-show="provApiKey">👁 إظهار Show</button>
+        <button class="ghost" type="button" data-show="provApiKey" aria-pressed="false">👁 إظهار Show</button>
       </div>
       <div class="hint" id="provApiKeyHint"></div></div>
     <div class="field" data-prov="bot_token"><label for="provBotToken">توكن البوت Bot token</label>
       <div class="row">
         <input id="provBotToken" type="password" dir="ltr" autocomplete="new-password"
           placeholder="123456789:AA…">
-        <button class="ghost" type="button" data-show="provBotToken">👁 إظهار Show</button>
+        <button class="ghost" type="button" data-show="provBotToken" aria-pressed="false">👁 إظهار Show</button>
       </div>
       <div class="hint" id="provBotTokenHint"></div></div>
     <div class="field" data-prov="allowed_chat_id"><label for="provChatId">رقم الشات المسموح Allowed chat ID</label>
-      <input id="provChatId" dir="ltr" inputmode="numeric" autocomplete="off"
-        placeholder="-1001234567890">
+      <input id="provChatId" dir="ltr" inputmode="text" pattern="-?[0-9]+"
+        title="رقم الشات، وممكن يبدأ بسالب للمجموعات Chat id, optionally starting with - for groups"
+        autocomplete="off" placeholder="-1001234567890">
       <div class="hint">رقم بس. الأفضل رقم شاتك الخاص؛ لو حطيت رقم مجموعة (-100…) أي عضو فيها يقدر يبعت أوامر. Numeric only; prefer your private chat id — a group id lets every group member command the PC.</div></div>
     <div class="field" data-prov="base_url"><label for="provBaseUrl">رابط المنصة Base URL</label>
       <input id="provBaseUrl" dir="ltr" autocomplete="off" placeholder="https://…">
@@ -242,6 +263,7 @@ padding:13px 24px;font-size:16px;font-weight:800}
       <button class="danger" id="provClearBtn" onclick="clearProviderKeys()">🗑 مسح المفاتيح Clear keys</button>
       <span class="dim" id="provNote"></span>
     </div>
+    </fieldset>
   </div>
 </section>
 
@@ -273,8 +295,17 @@ async function api(path,method='GET',body){
   finally{clearTimeout(timer)}
 }
 const $=id=>document.getElementById(id);
-const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const human=n=>n<1024?n+' B':n<1048576?Math.round(n/1024)+' KB':(n/1048576).toFixed(1)+' MB';
+const esc=s=>String(s??'').replace(/[\u202A-\u202E\u2066-\u2069]/g,'')
+  .replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const human=n=>{
+  const v=Number(n);
+  if(n===null||n===undefined||n===''||!Number.isFinite(v)||v<0)return '—';
+  if(v<1024)return Math.round(v)+' B';
+  if(v<1048576)return Math.round(v/1024)+' KB';
+  if(v<1073741824)return (v/1048576).toFixed(1)+' MB';
+  if(v<1099511627776)return (v/1073741824).toFixed(1)+' GB';
+  return (v/1099511627776).toFixed(1)+' TB';
+};
 let toastTimer=null;
 function toast(msg){
   const t=$('toast');t.textContent=msg;t.style.display='block';
@@ -298,8 +329,12 @@ $('cmdBox').addEventListener('keydown',e=>{
   if(e.key==='Enter'&&(e.ctrlKey||e.metaKey))execCmd();
 });
 function copyOutput(){
-  navigator.clipboard&&navigator.clipboard.writeText($('cmdOut').textContent)
-    .then(()=>toast('اتنسخت ✓'),()=>toast('النسخ ما نفعش'));
+  if(!navigator.clipboard||!navigator.clipboard.writeText){
+    toast('النسخ التلقائي مش متاح هنا — حدّد النتيجة وانسخها يدويًا');
+    return;
+  }
+  navigator.clipboard.writeText($('cmdOut').textContent)
+    .then(()=>toast('اتنسخت ✓'),()=>toast('النسخ ما نفعش — حدّد النتيجة وانسخها يدويًا'));
 }
 
 /* ---- Visual agent (الوكيل البصري) ---- */
@@ -329,6 +364,23 @@ function visualModeLabel(mode){
   if(mode==='drive')return '⚠️ تحكم Drive — بينفّذ نقر وكتابة';
   if(mode==='guide')return 'إرشاد Guide — اقتراحات فقط، من غير تنفيذ';
   return esc(mode||'—');
+}
+function fmtVisualAction(a){
+  if(a===null||a===undefined)return '';
+  if(typeof a!=='object')return esc(a);
+  const parts=[];
+  if(a.type)parts.push('النوع Type: '+a.type);
+  if(a.x!==undefined||a.y!==undefined)parts.push('المكان At: ('+a.x+', '+a.y+')');
+  if(a.x2!==undefined||a.y2!==undefined)parts.push('إلى To: ('+a.x2+', '+a.y2+')');
+  if(a.key)parts.push('مفتاح Key: '+a.key);
+  if(Array.isArray(a.keys)&&a.keys.length)parts.push('مفاتيح Keys: '+a.keys.join('+'));
+  if(a.amount!==undefined)parts.push('تمرير Scroll: '+a.amount);
+  if(a.seconds!==undefined)parts.push('انتظار Wait: '+a.seconds+'s');
+  if(a.text_length!==undefined)parts.push('نص Text: '+a.text_length+' حرف chars');
+  if(a.target)parts.push('الهدف Target: '+a.target);
+  if(a.reason)parts.push('السبب Reason: '+a.reason);
+  if(!parts.length)return esc(JSON.stringify(a,null,2));
+  return esc(parts.join(' · '));
 }
 function renderVisual(v){
   if(!v||typeof v!=='object')v={state:'idle'};
@@ -360,7 +412,7 @@ function renderVisual(v){
   const logLines=Array.isArray(v.log)?v.log.slice(-100):[];
   const logHtml=logLines.length?('<div class="dim">السجل Log:</div>'
     +'<pre class="visual-log">'+logLines.map(x=>esc(x)).join('\n')+'</pre>'):'';
-  const stopHtml='<button class="danger visual-stop" data-visual-stop="1">'
+  const stopHtml='<button class="danger visual-stop" data-visual-stop="1" data-visual="stop">'
     +'⏹ إيقاف جلسة الوكيل البصري Stop visual session</button>';
   let html='';
   if(state==='idle'){
@@ -377,8 +429,8 @@ function renderVisual(v){
         :'<p style="margin:8px 0 0">الموافقة هتفتح الشاشة ووضع <b>Guide</b> هيقترح بس ومش هينفّذ. '
           +'Approving opens the screen; Guide only proposes.</p>')
       +'<div class="row" style="margin-top:12px">'
-      +'<button class="act" data-visual-decide="1">✅ أوافق Approve</button>'
-      +'<button class="danger" data-visual-decide="0">❌ أرفض Reject</button>'
+      +'<button class="act" data-visual-decide="1" data-visual="decide-approve">✅ أوافق Approve</button>'
+      +'<button class="danger" data-visual-decide="0" data-visual="decide-reject">❌ أرفض Reject</button>'
       +'</div></div>'+logHtml;
   }else if(state==='running'||state==='waiting_confirmation'){
     let pendingHtml='';
@@ -386,13 +438,17 @@ function renderVisual(v){
       const pLeft=fmtLeft(v.pending.left);
       pendingHtml='<div class="errbox">⚠️ <b>إجراء خطير مستني تأكيدك — Destructive action, needs confirmation</b>'
         +(v.pending.action?('<div class="dim" style="margin-top:8px">الإجراء Action:</div>'
-          +'<div class="visual-task visual-pending-action">'+esc(v.pending.action)+'</div>'):'')
+          +'<div class="visual-task visual-pending-action">'+fmtVisualAction(v.pending.action)+'</div>'):'')
+        +(v.pending.text_preview?('<div class="dim">النص اللي هيتكتب Text to type'
+          +(v.pending.text_truncated?(' (أول ٥٠٠ حرف من '+esc(v.pending.text_length||'')+' — مقطوع للعرض، النص الكامل هيتكتب) (first 500 of '+esc(v.pending.text_length||'')+' chars — preview truncated, full text will be typed)'):'')
+          +':</div>'
+          +'<div class="visual-task visual-pending-action">'+esc(v.pending.text_preview)+'</div>'):'')
         +(v.pending.reason?('<div class="dim">السبب Reason:</div>'
           +'<div class="visual-task visual-pending-action">'+esc(v.pending.reason)+'</div>'):'')
         +(pLeft?('<div class="dim">باقي على القرار Time left: '+pLeft+'</div>'):'')
         +'<div class="row" style="margin-top:12px">'
-        +'<button class="act" data-visual-confirm="1">✅ أوافق مرة واحدة Approve once</button>'
-        +'<button class="danger" data-visual-confirm="0">❌ أرفض Reject</button>'
+        +'<button class="act" data-visual-confirm="1" data-visual="confirm-approve">✅ أوافق مرة واحدة Approve once</button>'
+        +'<button class="danger" data-visual-confirm="0" data-visual="confirm-reject">❌ أرفض Reject</button>'
         +'</div></div>';
     }else if(state==='waiting_confirmation'){
       pendingHtml='<div class="warnbox">⏳ مستني تأكيدك على إجراء… '
@@ -413,8 +469,11 @@ function renderVisual(v){
       +(info.length?('<div style="margin-top:8px">'+info.join('<br>')+'</div>'):'')
       +taskHtml
       +'<div class="visual-task">'+esc(v.result||v.error||'محتاج توضيح منك عشان يكمّل.')+'</div>'
-      +'</div>'+lastHtml+logHtml
-      +((visualSession!==null&&visualSession!=='')?stopHtml:'');
+      +'<p style="margin:8px 0 0">رد من الموبايل في نفس المحادثة — صفحة الكمبيوتر '
+      +'مفيهاش مكان للرد هنا (مفيش PC answer endpoint). '
+      +'Reply from the phone in the same conversation; this PC page has no answer box. '
+      +'أو وقّف الجلسة من زرار الإيقاف تحت.</p>'
+      +'</div>'+lastHtml+logHtml+stopHtml;
   }else if(state==='error'){
     html='<div class="errbox">❌ <b>الوكيل البصري وقف بخطأ — Error</b>'
       +(info.length?('<div style="margin-top:8px">'+info.join('<br>')+'</div>'):'')
@@ -430,16 +489,30 @@ function renderVisual(v){
   }else{
     html='<div class="msg">👁️ <b>'+esc(state)+'</b>'
       +(info.length?('<div style="margin-top:6px">'+info.join('<br>')+'</div>'):'')
-      +'</div>'+taskHtml+lastHtml+logHtml;
+      +'</div>'+taskHtml+lastHtml+logHtml+stopHtml;
   }
   if(html===lastVisualHtml)return;   // keep buttons/log scroll when unchanged
+  const vBody=$('visualBody');
+  const active=document.activeElement;
+  const focusKey=(active&&vBody.contains(active)&&active.dataset)
+    ?active.dataset.visual:null;
+  const oldLog=vBody.querySelector('.visual-log');
+  const logTop=oldLog?oldLog.scrollTop:null;
   lastVisualHtml=html;
-  $('visualBody').innerHTML=html;
+  vBody.innerHTML=html;
   document.querySelectorAll('[data-visual-decide]').forEach(b=>b.onclick=()=>
     visualDecide(b.dataset.visualDecide==='1'));
   document.querySelectorAll('[data-visual-confirm]').forEach(b=>b.onclick=()=>
     visualConfirm(b.dataset.visualConfirm==='1'));
   document.querySelectorAll('[data-visual-stop]').forEach(b=>b.onclick=()=>visualStop());
+  if(logTop!==null){
+    const newLog=vBody.querySelector('.visual-log');
+    if(newLog)newLog.scrollTop=logTop;
+  }
+  if(focusKey){
+    const el=vBody.querySelector('[data-visual="'+focusKey+'"]');
+    if(el)el.focus({preventScroll:true});
+  }
 }
 async function visualPost(key,path,body,okMsg){
   await once(key,async()=>{
@@ -469,20 +542,50 @@ function visualStop(){
     {session:visualSession},'جلسة الوكيل البصري اتوقفت ⏹');
 }
 
-let refreshing=false;
+let refreshing=false,refreshQueued=false,bridgeStopped=false,pollTimer=null;
+let driveLockedUI=false,gemNeedsResync=false;
+const htmlCache={};
+function setHtml(id,html){
+  if(htmlCache[id]===html)return false;
+  htmlCache[id]=html;$(id).innerHTML=html;return true;
+}
+let screenClientSig=null;
+function setDriveLockedUI(locked,visualActive){
+  driveLockedUI=locked;
+  $('screenClient').disabled=locked;
+  $('screenMode').disabled=locked;
+  $('screenStartBtn').disabled=locked||busy.has('screen-start');
+  // Stop stays available during Drive lockdown (only its own in-flight
+  // request disables it): manual Drive has no visual-card Stop button.
+  $('screenStopBtn').disabled=busy.has('screen-stop');
+  if(locked)$('screenTxt').textContent=visualActive
+    ?'تحكم Drive شغال — الإيقاف من كارت الوكيل البصري أو زرار «اقفل المشاركة»'
+    :'تحكم Drive شغال — الإيقاف من زرار «اقفل المشاركة» تحت أو الإيقاف الفوري فوق';
+}
 async function refresh(){
-  if(refreshing||document.hidden)return;
+  if(bridgeStopped)return;
+  if(refreshing){refreshQueued=true;return;}
+  if(document.hidden)return;
   refreshing=true;
+  try{
+    do{refreshQueued=false;await refreshOnce();}
+    while(refreshQueued&&!bridgeStopped&&!document.hidden);
+  }finally{refreshing=false;}
+}
+async function refreshOnce(){
   try{
   // Visual status first: it stays allowed during Drive control, when most
   // other local GET endpoints intentionally return 403. The visual card
   // (and its Stop button) must keep updating in that state.
   const v=await api('/api/visual/status');
-  let driveLocked=false;
+  if(bridgeStopped)return;
+  let driveLocked=false,visualActive=false;
   if(v.ok&&v.j&&v.j.visual){
     renderVisual(v.j.visual);
-    driveLocked=v.j.visual.mode==='drive'
-      &&['running','waiting_confirmation'].includes(v.j.visual.state);
+    visualActive=['running','executing','waiting_confirmation'].includes(v.j.visual.state);
+    driveLocked=v.j.screen_control===true||v.j.visual.mode==='drive'
+      &&visualActive;
+    if(!driveLocked)setDriveLockedUI(false,false);
   }
   if(driveLocked){
     // Expected lockdown, not a disconnect: keep the last data in the other
@@ -490,11 +593,13 @@ async function refresh(){
     $('connDot').className='dot rec';
     $('connTxt').textContent='تحكم Drive شغال — أقسام مقفولة مؤقتًا';
     $('screenDot').className='dot rec';
-    $('screenTxt').textContent='تحكم Drive شغال — الإيقاف من كارت الوكيل البصري';
+    setDriveLockedUI(true,visualActive);
     return;
   }
   const s=await api('/api/status');
+  if(bridgeStopped)return;
   if(s.ok){
+    setDriveLockedUI(false,false);
     $('connDot').className='dot on';
     $('connTxt').textContent=(s.j.host||'الكمبيوتر')+' · منفذ '+(s.j.port||'');
     if(s.j.app)$('appName').textContent='🌉 '+s.j.app;
@@ -508,31 +613,42 @@ async function refresh(){
     // not a disconnect, and no toast — the visual card above still updated.
     $('connDot').className='dot rec';
     $('connTxt').textContent='تحكم Drive شغال — أقسام مقفولة مؤقتًا';
-  }else{$('connDot').className='dot';$('connTxt').textContent='مش متصل';}
+    setDriveLockedUI(true,visualActive);
+  }else{
+    setDriveLockedUI(false,false);
+    $('connDot').className='dot';$('connTxt').textContent='مش متصل';
+  }
   // Everything below only updates on success: a 403 during Drive control
   // keeps the last shown data and never toasts.
   const c=await api('/api/clients');
   if(c.ok){
     const list=(c.j.clients||[]).filter(x=>!x.revoked);
     $('clientsN').textContent=list.length;
-    const keep=$('screenClient').value;
-    $('screenClient').innerHTML=list.map(x=>
-      `<option value="${esc(x.id)}">${esc(x.name||x.id)}</option>`).join('');
-    if(list.some(x=>x.id===keep))$('screenClient').value=keep;
-    $('clientsList').innerHTML=list.length?list.map(x=>
+    const clientSig=list.map(x=>String(x.id??'')).join('\u0000');
+    if(clientSig!==screenClientSig){
+      screenClientSig=clientSig;
+      const keep=$('screenClient').value;
+      $('screenClient').innerHTML=list.map(x=>
+        `<option value="${esc(x.id)}">${esc(x.name||x.id)}</option>`).join('');
+      if(list.some(x=>x.id===keep))$('screenClient').value=keep;
+    }
+    const clientsHtml=list.length?list.map(x=>
       `<div class="msg">📱 <b>${esc(x.name||x.id)}</b> · ${esc(x.mode||'')}
        <span class="dim">${esc(x.last_seen||'')} ${esc(x.last_ip||'')}</span>
        <div class="row" style="margin-top:6px">
        <button class="danger" data-revoke="${esc(x.id)}" data-name="${esc(x.name||x.id)}">إلغاء الربط</button>
        </div></div>`).join('')
       :'<p class="dim">مفيش أجهزة مربوطة.</p>';
-    document.querySelectorAll('[data-revoke]').forEach(b=>b.onclick=()=>revokeClient(b));
+    if(setHtml('clientsList',clientsHtml))
+      document.querySelectorAll('[data-revoke]').forEach(b=>b.onclick=()=>revokeClient(b));
   }
   const g=await api('/api/gemini');
   if(g.ok){
     const on=!!(g.j.gemini&&g.j.gemini.on);
-    if(document.activeElement!==$('gemToggle')&&!busy.has('gem'))
-      $('gemToggle').checked=on;
+    if(gemNeedsResync
+        ||(document.activeElement!==$('gemToggle')&&!busy.has('gem'))){
+      $('gemToggle').checked=on;gemNeedsResync=false;
+    }
     $('gemTxt').textContent=on?'شغال':'مقفول';
     $('gemNote').textContent=(g.j.gemini&&g.j.gemini.note)||'';
   }
@@ -540,39 +656,41 @@ async function refresh(){
   if(a.ok){
     const rows=a.j.approvals||[];
     $('apprBadge').hidden=!rows.length;$('apprBadge').textContent=rows.length;
-    $('approvals').innerHTML=rows.length?rows.map(r=>
+    const approvalsHtml=rows.length?rows.map(r=>
       `<div class="msg">⚠️ <b>${esc(r.name||r.via||'')}</b>
        ${r.danger?'<span class="badge">'+esc(r.danger)+'</span>':''}
        <pre>${esc(r.cmd)}</pre>
        <div class="dim">${esc(r.cwd||'')}</div>
        <div class="row"><button class="act" data-decide="${esc(r.request)}" data-yes="1">✅ أوافق</button>
        <button class="danger" data-decide="${esc(r.request)}" data-yes="0">❌ أرفض</button>
-       <span class="dim">باقي ${r.left} ثانية</span></div></div>`).join('')
+       <span class="dim">باقي ${esc(numOrNull(r.left)??'')} ثانية</span></div></div>`).join('')
       :'<p class="dim">مفيش موافقات مستنية.</p>';
-    document.querySelectorAll('[data-decide]').forEach(b=>b.onclick=()=>
-      decide(b.dataset.decide,b.dataset.yes==='1'));
+    if(setHtml('approvals',approvalsHtml))
+      document.querySelectorAll('[data-decide]').forEach(b=>b.onclick=()=>
+        decide(b.dataset.decide,b.dataset.yes==='1'));
   }
   const p=await api('/api/pair/list');
   if(p.ok){
     const rows=p.j.pending||[];
     $('pairBadge').hidden=!rows.length;$('pairBadge').textContent=rows.length;
-    $('pairList').innerHTML=rows.length?rows.map(r=>
+    const pairHtml=rows.length?rows.map(r=>
       `<div class="msg">📱 <b>${esc(r.name||'جهاز')}</b>
-       <span class="dim">${esc(r.ip||'')} · باقي ${r.expires_in??''} ثانية</span>
+       <span class="dim">${esc(r.ip||'')} · باقي ${esc(numOrNull(r.expires_in)??'')} ثانية</span>
        <div class="row"><button class="act" data-pair="${esc(r.pair_id||r.id)}" data-yes="1">✅ اربط</button>
        <button class="danger" data-pair="${esc(r.pair_id||r.id)}" data-yes="0">❌ ارفض</button>
        </div></div>`).join(''):'<p class="dim">مفيش طلبات ربط.</p>';
-    document.querySelectorAll('[data-pair]').forEach(b=>b.onclick=()=>
-      pairDecide(b.dataset.pair,b.dataset.yes==='1'));
+    if(setHtml('pairList',pairHtml))
+      document.querySelectorAll('[data-pair]').forEach(b=>b.onclick=()=>
+        pairDecide(b.dataset.pair,b.dataset.yes==='1'));
   }
   const sa=await api('/api/screen/asks');
   if(sa.ok)$('screenAsks').textContent=sa.j.count?('طلب مشاركة من: '+
     (sa.j.asks||[]).map(x=>x.name).join('، ')):'';
   const j=await api('/api/jobs');
-  if(j.ok)$('jobs').innerHTML=(j.j.jobs||[]).slice(0,10).map(x=>
-    `<div class="msg">#${x.id} · ${esc(x.status)} <span class="dim">${esc(x.cmd||'')}</span></div>`
-    ).join('')||'<p class="dim">لسه مفيش شغلانات.</p>';
-  }finally{refreshing=false}
+  if(j.ok)setHtml('jobs',(j.j.jobs||[]).slice(0,10).map(x=>
+    `<div class="msg">#${esc(x.id)} · ${esc(x.status)} <span class="dim">${esc(x.cmd||'')}</span></div>`
+    ).join('')||'<p class="dim">لسه مفيش شغلانات.</p>');
+  }finally{/* refreshing flag is owned by refresh() */}
 }
 async function decide(req,yes){
   await once('decide-'+req,async()=>{
@@ -638,7 +756,7 @@ async function screenStart(){
       const r=await api('/api/screen/start','POST',{client:id,minutes:30,mode});
       toast(r.ok?('المشاركة اتفتحت ✓ ('+mode+' · ٣٠ دقيقة)')
                 :(r.j.error||'ما اتفتحتش'));
-    }finally{$('screenStartBtn').disabled=false;refresh();}
+    }finally{$('screenStartBtn').disabled=driveLockedUI;refresh();}
   });
 }
 async function screenStop(){
@@ -647,23 +765,43 @@ async function screenStop(){
     try{
       const r=await api('/api/screen/stop','POST',{});
       toast(r.ok?'المشاركة اتقفلت'
-        :r.status===403?'مقفول أثناء تحكم Drive — استخدم زرار إيقاف جلسة الوكيل البصري فوق'
+        :r.status===403?'المشاركة مقفولة — جرّب زرار الإيقاف الفوري فوق'
         :('ما نفعش: '+(r.j.error||r.status)));
     }finally{$('screenStopBtn').disabled=false;refresh();}
   });
 }
 async function stopBridge(){
-  if(!confirm('توقف برنامج Bridge Control على الكمبيوتر؟'))return;
-  await api('/api/stop','POST',{});$('connTxt').textContent='اتوقف';
-  toast('البرنامج اتوقف');
+  await once('stop-bridge',async()=>{
+    if(bridgeStopped)return;
+    if(!confirm('توقف برنامج Bridge Control على الكمبيوتر؟'))return;
+    $('globalStopBtn').disabled=true;
+    const r=await api('/api/stop','POST',{});
+    if(!r.ok){
+      $('globalStopBtn').disabled=false;
+      toast('الإيقاف فشل: '+((r.j&&r.j.error)||r.status));
+      return;
+    }
+    bridgeStopped=true;refreshQueued=false;
+    if(pollTimer!==null)clearInterval(pollTimer);
+    $('connDot').className='dot';
+    $('connTxt').textContent='اتوقف';toast('البرنامج اتوقف');
+  });
 }
-$('gemToggle').onchange=e=>once('gem',async()=>{
-  const want=e.target.checked;
-  const r=await api(want?'/api/gemini/on':'/api/gemini/off','POST',{});
-  if(!r.ok){toast(r.j.error||'جيميناي ما اشتغلش');e.target.checked=!want;}
-  else toast(want?'طلب جيميناي اتبعت للموبايل ✓':'طلب جيميناي اتقفل');
+$('gemToggle').onchange=e=>{(async()=>{
+  await once('gem',async()=>{
+    const want=e.target.checked;
+    e.target.disabled=true;
+    try{
+      const r=await api(want?'/api/gemini/on':'/api/gemini/off','POST',{});
+      if(!r.ok){toast(r.j.error||'جيميناي ما اشتغلش');e.target.checked=!want;}
+      else toast(want?'طلب جيميناي اتبعت للموبايل ✓':'طلب جيميناي اتقفل');
+    }finally{
+      e.target.disabled=false;
+      gemNeedsResync=true;   // next refresh re-reads the server state
+    }
+  });
   refresh();
-});
+})()};
 async function pollJob(id){
   let misses=0;
   for(let i=0;i<900;i++){
@@ -714,30 +852,43 @@ async function execCmd(){
     }
   });
 }
+let filesLoadSeq=0;
 async function loadFiles(){
+  const seq=++filesLoadSeq;
   const r=await api('/api/files/list');
+  if(seq!==filesLoadSeq)return;   // a newer load superseded this one
   if(!r.ok){$('filesNote').textContent='مش عارف أجيب القايمة';return;}
   const rows=r.j.files||[];
   $('filesNote').textContent=rows.length+' ملف · '+ (r.j.folder||'');
   $('filesBody').innerHTML=rows.map(f=>
     `<tr><td>📄 ${esc(f.name)}</td><td>${human(f.size)}</td>
-     <td><a href="/api/files/download?name=${encodeURIComponent(f.name)}">⬇ تنزيل</a></td></tr>`
+     <td><a href="/api/files/download?name=${encodeURIComponent(f.name)}" download>⬇ تنزيل</a></td></tr>`
     ).join('');
 }
 async function uploadFile(){
   const f=$('filePick').files[0];
   if(!f){toast('اختار ملف الأول');return;}
   await once('upload',async()=>{
+    $('uploadBtn').disabled=true;
     $('filesNote').textContent='بيرفع '+f.name+'…';
+    let result;
     try{
       const r=await fetch('/api/files/upload',{method:'POST',
         headers:{'X-Bridge-Csrf':CSRF,'X-Filename':encodeURIComponent(f.name),
                  'Content-Type':f.type||'application/octet-stream'},body:f});
       let j={};try{j=await r.json()}catch(e){}
-      $('filesNote').textContent=r.ok?('اترفع ✓ باسم '+(j.name||f.name))
+      if(r.ok)$('filePick').value='';
+      result=r.ok?('اترفع ✓ باسم '+(j.name||f.name))
         :('الرفع فشل: '+(j.error||r.status));
-    }catch(e){$('filesNote').textContent='الرفع فشل: الاتصال وقع';}
-    loadFiles();
+    }catch(e){result='الرفع فشل: الاتصال وقع';}
+    try{
+      // Refresh the list first: loadFiles writes its own note, and the
+      // upload result must be the note left standing afterwards.
+      await loadFiles();
+    }finally{
+      $('filesNote').textContent=result;
+      $('uploadBtn').disabled=false;
+    }
   });
 }
 
@@ -764,7 +915,17 @@ const PROVIDER_FIELDS={
   claude:['api_key','base_url','model'],
   custom:['api_key','base_url','model']
 };
-let provDirty=false,provLoaded=false;
+let provDirty=false,provLoaded=false,provLoadGen=0,provDirtySeq=0;
+function setProvDirty(v){provDirty=v;const b=$('provBadge');if(b)b.hidden=!v;}
+function markProvDirty(){setProvDirty(true);provDirtySeq++;}
+function resetSecretVisibility(){
+  document.querySelectorAll('[data-show]').forEach(b=>{
+    const input=$(b.dataset.show);
+    if(input)input.type='password';
+    b.textContent='👁 إظهار Show';
+    b.setAttribute('aria-pressed','false');
+  });
+}
 function provPlatform(){return $('provPlatform').value}
 function applyProviderFields(){
   const show=PROVIDER_FIELDS[provPlatform()]||[];
@@ -801,8 +962,15 @@ function renderProviderHints(c){
       ?new Date(c.updated_at).toLocaleString():c.updated_at)):'';
 }
 async function loadProviders(force){
-  if(provLoaded&&!force&&provDirty)return;
+  if(force&&provDirty&&!confirm(
+    'فيه تعديلات مش محفوظة — إعادة التحميل هتمسحها. أكمل؟\n'
+    +'Unsaved changes will be lost. Reload anyway?'))return;
+  if(!force&&provDirty)return;
+  const gen=++provLoadGen;
+  const dirtySeqAtStart=provDirtySeq;
   const r=await api('/api/config/providers');
+  if(gen!==provLoadGen)return;   // a newer load/save/clear superseded this
+  if(provDirtySeq!==dirtySeqAtStart)return;   // typed during load: keep it
   if(!r.ok){$('provNote').textContent='ما عرفتش أجيب الإعدادات: '+(r.j.error||r.status);return;}
   const c=r.j.providers||r.j.config||{};
   if(r.j.app)$('appName').textContent='🌉 '+r.j.app;
@@ -815,10 +983,12 @@ async function loadProviders(force){
   $('provModel').value=c.model||'';
   $('provSync').checked=!!c.sync_keys_with_phone;
   applyProviderFields();renderProviderHints(c);
-  provDirty=false;provLoaded=true;
+  resetSecretVisibility();
+  setProvDirty(false);provLoaded=true;
 }
 async function saveProviders(){
   await once('prov-save',async()=>{
+    provLoadGen++;   // an in-flight load must not overwrite this save
     const platform=provPlatform();
     const show=PROVIDER_FIELDS[platform]||[];
     const body={platform,sync_keys_with_phone:$('provSync').checked};
@@ -831,46 +1001,56 @@ async function saveProviders(){
       body.api_key=$('provApiKey').value.trim();
     if(show.includes('bot_token')&&$('provBotToken').value.trim())
       body.bot_token=$('provBotToken').value.trim();
-    $('provSaveBtn').disabled=true;
+    $('provFieldset').disabled=true;
     try{
       const r=await api('/api/config/providers','POST',body);
       if(!r.ok){toast('ما اتحفظش: '+(r.j.error||r.status));return;}
       $('provApiKey').value='';$('provBotToken').value='';
-      provDirty=false;
+      setProvDirty(false);
       renderProviderHints(r.j.providers||r.j.config||{});
       toast('إعدادات المنصة اتحفظت ✓ Platform settings saved');
-    }finally{$('provSaveBtn').disabled=false;}
+    }finally{
+      $('provFieldset').disabled=false;
+      resetSecretVisibility();
+    }
   });
 }
 async function clearProviderKeys(){
   if(!confirm('مسح مفتاح API وتوكن البوت المحفوظين على الكمبيوتر؟\n'
     +'Clear the saved API key and bot token on this PC?'))return;
   await once('prov-clear',async()=>{
-    $('provClearBtn').disabled=true;
+    provLoadGen++;   // an in-flight load must not resurrect cleared hints
+    $('provFieldset').disabled=true;
     try{
       const r=await api('/api/config/providers','POST',{clear_keys:true});
       if(!r.ok){toast('المسح ما نفعش: '+(r.j.error||r.status));return;}
       $('provApiKey').value='';$('provBotToken').value='';
       renderProviderHints(r.j.providers||r.j.config||{});
       toast('المفاتيح اتمسحت ✓ Keys cleared');
-    }finally{$('provClearBtn').disabled=false;}
+    }finally{
+      $('provFieldset').disabled=false;
+      resetSecretVisibility();
+    }
   });
 }
 $('provPlatform').addEventListener('change',()=>{
-  provDirty=true;fillProviderDefaults();applyProviderFields();
+  markProvDirty();resetSecretVisibility();
+  fillProviderDefaults();applyProviderFields();
 });
-['provBotName','provApiKey','provBotToken','provChatId','provBaseUrl','provModel','provSync']
-  .forEach(id=>$(id).addEventListener('input',()=>{provDirty=true;}));
+['provBotName','provApiKey','provBotToken','provChatId','provBaseUrl','provModel']
+  .forEach(id=>$(id).addEventListener('input',markProvDirty));
+$('provSync').addEventListener('change',markProvDirty);
 document.querySelectorAll('[data-show]').forEach(b=>b.onclick=()=>{
   const input=$(b.dataset.show);
   const showing=input.type==='text';
   input.type=showing?'password':'text';
   b.textContent=showing?'👁 إظهار Show':'🙈 إخفاء Hide';
+  b.setAttribute('aria-pressed',showing?'false':'true');
 });
 applyProviderFields();
 
 loadProviders();
-refresh();setInterval(refresh,4000);
+refresh();pollTimer=setInterval(refresh,4000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
 </script>
 </body>

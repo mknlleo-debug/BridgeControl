@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The LAN bridge is plain http on private/loopback addresses only.
+     Android domain-config cannot express private IPv4 CIDRs, so this
+     file permits cleartext at the platform level and
+     Api.cleartextAllowed() enforces private/loopback-only in code
+     before every request. Public http is refused by the app. -->
+<network-security-config><base-config cleartextTrafficPermitted="true"/></network-security-config>

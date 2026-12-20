@@ -172,8 +172,10 @@ public class Board {
                 org.json.JSONObject o = new org.json.JSONObject(t);
                 if (!o.has(name) || o.isNull(name)) return "";
                 Object v = o.get(name);
+                // Scalar fields only: a nested object is never shown
+                // as its JSON (or "[object Object]").
                 if (v instanceof org.json.JSONObject || v instanceof org.json.JSONArray)
-                    return v.toString();
+                    return "";
                 return String.valueOf(v);
             } catch (Exception ignored) { }
         }
@@ -206,9 +208,28 @@ public class Board {
         catch (Exception e) { return ""; }
     }
 
-    /** https, or plain http only to a private address (Api enforces it too). */
+    /**
+     * The board key travels with every board request, so the board
+     * must be https — plain http only to this same device (loopback
+     * development), never across the LAN in cleartext.
+     */
     static boolean boardUrlOk(String base) {
-        return base != null && Api.cleartextAllowed(base.trim());
+        if (base == null) return false;
+        String b = base.trim();
+        if (!Api.cleartextAllowed(b)) return false;
+        try {
+            java.net.URI u = new java.net.URI(b);
+            String scheme = u.getScheme() == null ? ""
+                    : u.getScheme().toLowerCase(java.util.Locale.US);
+            if ("https".equals(scheme)) return true;
+            if (!"http".equals(scheme)) return false;
+            String host = u.getHost() == null ? ""
+                    : u.getHost().toLowerCase(java.util.Locale.US);
+            return host.equals("localhost") || host.equals("127.0.0.1")
+                    || host.equals("::1") || host.equals("[::1]");
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     static Api.R badBoard() {
@@ -233,15 +254,22 @@ public class Board {
                               String text) {
         if (!boardUrlOk(base)) return badBoard();
         String root = base.trim().replaceAll("/+$", "");
-        String url = board != null && board.length() > 0
-                ? root + "/post?b=" + enc(board) + "&k=" + enc(key)
-                : root + "/post?k=" + enc(key);
         String body = "{\"from\":\"" + esc(from) + "\",\"to\":\"" + esc(to) +
                 "\",\"text\":\"" + esc(text) + "\"}";
-        // The key also goes in a header, so a worker that accepts it there
-        // never needs it in the URL; the query stays only for compatibility
-        // with the current worker, over https.
-        return Api.req(url, "POST", "", "", body, 10000, null, key);
+        // Header-only first (X-Board-Key): the key stays out of URLs/logs.
+        // Explicit legacy fallback: only if the worker rejects the header
+        // form (401/403/404) retry once with ?k= over https.
+        String url = root + "/post"
+                + (board != null && board.length() > 0
+                        ? "?b=" + enc(board) : "");
+        Api.R r = Api.req(url, "POST", "", "", body, 10000, null, key);
+        if (r.code == 401 || r.code == 403 || r.code == 404) {
+            String legacy = board != null && board.length() > 0
+                    ? root + "/post?b=" + enc(board) + "&k=" + enc(key)
+                    : root + "/post?k=" + enc(key);
+            r = Api.req(legacy, "POST", "", "", body, 10000, null, key);
+        }
+        return r;
     }
 
     /** Moves the cursor past every message in this batch, reply or not. */
@@ -284,11 +312,21 @@ public class Board {
     public static Api.R pollR(String base, String board, String key, String after) {
         if (!boardUrlOk(base)) return badBoard();
         String root = base.trim().replaceAll("/+$", "");
-        String url = board != null && board.length() > 0
-                ? root + "/msgs?b=" + enc(board) + "&k=" + enc(key)
-                : root + "/msgs?k=" + enc(key);
-        if (after != null && after.length() > 0) url += "&after=" + enc(after);
+        String url = root + "/msgs"
+                + (board != null && board.length() > 0
+                        ? "?b=" + enc(board) : "");
+        if (after != null && after.length() > 0)
+            url += (url.contains("?") ? "&" : "?") + "after=" + enc(after);
         Api.R r = Api.req(url, "GET", "", "", null, 10000, null, key);
+        if (r.code == 401 || r.code == 403 || r.code == 404) {
+            // Legacy worker: key in query (https only, checked above).
+            String legacy = board != null && board.length() > 0
+                    ? root + "/msgs?b=" + enc(board) + "&k=" + enc(key)
+                    : root + "/msgs?k=" + enc(key);
+            if (after != null && after.length() > 0)
+                legacy += "&after=" + enc(after);
+            r = Api.req(legacy, "GET", "", "", null, 10000, null, key);
+        }
         if (r.ok()) {
             String t = r.body == null ? "" : r.body.trim();
             if (t.length() == 0) return new Api.R(r.code, "[]");

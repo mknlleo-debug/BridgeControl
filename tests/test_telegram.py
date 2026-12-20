@@ -72,7 +72,7 @@ class TelegramTests(unittest.TestCase):
         self.assertIn("TelegramLogic.redact", client)
 
     def test_new_platforms_keep_existing_ones(self):
-        self.assertEqual(bridge.VERSION, "1.74.0")
+        self.assertEqual(bridge.VERSION, "1.75.6")
         for platform in ("offline", "telegram", "gemini", "openai",
                          "anthropic", "deepseek", "openrouter", "claude",
                          "custom"):

@@ -186,8 +186,47 @@ public class Store {
         return k;
     }
 
+    /**
+     * A bot token never contains whitespace, but a pasted one often
+     * picks up spaces/newlines from the copy source. Strip them all
+     * instead of storing a token that can never validate or poll.
+     */
+    static String normalizeBotToken(String v) {
+        if (v == null) return "";
+        StringBuilder sb = new StringBuilder(v.length());
+        for (int i = 0; i < v.length(); i++) {
+            char ch = v.charAt(i);
+            if (!Character.isWhitespace(ch) && ch != '\u00A0') sb.append(ch);
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Chat ids are plain signed numbers, but they get typed/pasted
+     * with spaces, a leading '+', or Arabic-Indic digits (١٢٣ /
+     * ۱۲۳) from an Arabic keyboard — all of which the strict
+     * validator rejected, so a correct id looked "not saved".
+     * Fold those to plain ASCII digits; anything else is left
+     * untouched so genuinely invalid input still fails validation.
+     */
+    static String normalizeChatId(String v) {
+        if (v == null) return "";
+        StringBuilder sb = new StringBuilder(v.length());
+        for (int i = 0; i < v.length(); i++) {
+            char ch = v.charAt(i);
+            if (ch >= '٠' && ch <= '٩') ch = (char) ('0' + ch - '٠');
+            else if (ch >= '۰' && ch <= '۹') ch = (char) ('0' + ch - '۰');
+            if (Character.isWhitespace(ch) || ch == '\u00A0') continue;
+            sb.append(ch);
+        }
+        String out = sb.toString();
+        if (out.length() > 1 && out.charAt(0) == '+')
+            out = out.substring(1);
+        return out;
+    }
+
     static String providerBotToken(Context c) {
-        return trim(get(c, "provider_bot_token", ""));
+        return normalizeBotToken(get(c, "provider_bot_token", ""));
     }
 
     static String providerBaseUrl(Context c) {
@@ -202,7 +241,7 @@ public class Store {
     }
 
     static String providerAllowedChatId(Context c) {
-        return trim(get(c, "provider_allowed_chat_id", ""));
+        return normalizeChatId(get(c, "provider_allowed_chat_id", ""));
     }
 
     static boolean providerSync(Context c) {
@@ -217,11 +256,14 @@ public class Store {
         }
     }
 
-    /** Masked hint only: •••• + last 4. The full secret is never shown. */
+    /** Masked hint only: •••• + last 4. The full secret is never shown,
+     *  and a short secret gets no tail at all (the tail would be most
+     *  of it) — same rule as the PC. */
     static String maskHint(String secret) {
         String v = trim(secret);
         if (v.length() == 0) return "";
-        return "••••" + (v.length() <= 4 ? v : v.substring(v.length() - 4));
+        return v.length() <= 4 ? "••••"
+                : "••••" + v.substring(v.length() - 4);
     }
 
     /** True when an AI platform is selected and usable from the phone. */
@@ -243,21 +285,40 @@ public class Store {
                                 String apiKey, String botToken, String baseUrl,
                                 String model, String allowedChatId,
                                 boolean sync) {
+        return saveProviderAt(c, platform, botName, apiKey, botToken,
+                baseUrl, model, allowedChatId, sync,
+                System.currentTimeMillis());
+    }
+
+    static boolean saveProviderAt(Context c, String platform, String botName,
+                                  String apiKey, String botToken, String baseUrl,
+                                  String model, String allowedChatId,
+                                  boolean sync, long updatedAt) {
         String p = isPlatform(platform) ? platform : "offline";
+        // Persist the canonical forms so what is stored is exactly
+        // what validation, polling, and sync later read back.
+        String cleanToken = normalizeBotToken(botToken);
+        String cleanChatId = normalizeChatId(allowedChatId);
         SharedPreferences.Editor e = sp(c).edit();
         e.putString("provider_platform", p);
         e.putString("provider_bot_name", trim(botName));
         e.putString("provider_api_key", trim(apiKey));
-        e.putString("provider_bot_token", trim(botToken));
+        e.putString("provider_bot_token", cleanToken);
         e.putString("provider_base_url", trim(baseUrl));
         e.putString("provider_model", trim(model));
-        e.putString("provider_allowed_chat_id", trim(allowedChatId));
+        e.putString("provider_allowed_chat_id", cleanChatId);
         e.putString("provider_sync_keys_with_phone", sync ? "1" : "0");
+        // Verbatim (clamped at 0): a sync payload with no updated_at
+        // must stay 0, not become "now" — otherwise the phone always
+        // looks newest and wins every later sync. Local saves pass
+        // System.currentTimeMillis() explicitly via saveProvider.
         e.putString("provider_updated_at",
-                String.valueOf(System.currentTimeMillis()));
-        if ("gemini".equals(p)) e.putString("gemini_api_key", trim(apiKey));
-        if (!"telegram".equals(p) || trim(botToken).length() == 0
-                || !TelegramLogic.validChatId(allowedChatId)) {
+                String.valueOf(Math.max(0, updatedAt)));
+        if ("gemini".equals(p) && trim(apiKey).length() > 0)
+            e.putString("gemini_api_key", trim(apiKey));
+        else e.remove("gemini_api_key");
+        if (!"telegram".equals(p) || !TelegramLogic.validBotToken(cleanToken)
+                || !TelegramLogic.validChatId(cleanChatId)) {
             e.putString("telegram_listening", "0");
             e.putString("telegram_state", "Stopped");
             e.putString("telegram_error", "");
@@ -304,10 +365,35 @@ public class Store {
         return o;
     }
 
+    /** String field only: an object/array/number is not a config value. */
+    private static String strField(org.json.JSONObject cfg, String key,
+                                   String fallback) {
+        if (!cfg.has(key) || cfg.isNull(key)) return fallback;
+        Object v = cfg.opt(key);
+        return v instanceof String ? ((String) v).trim() : fallback;
+    }
+
+    private static boolean secretOk(String v) {
+        return v.length() > 0 && v.length() <= 512
+                && !v.matches(".*[\\x00-\\x20\\x7f].*")
+                && v.indexOf('•') < 0 && !v.startsWith("***");
+    }
+
     /**
-     * Applies a config received from the PC. Only fields actually
-     * present are overwritten, and a masked secret (••••…) never
-     * replaces the real one. Returns true if anything was applied.
+     * Applies the winning config from a provider sync. Rules, matching
+     * the PC side:
+     *  - only fields actually present (and of the right type) apply;
+     *  - a blank or masked secret never replaces the real one;
+     *  - the phone's own sync toggle is never flipped by the PC (each
+     *    side owns its toggle; a push cannot flip the PC's either);
+     *  - updated_at is the PC config's own timestamp, preserved as-is
+     *    so the next sync can still tell which side is newer instead
+     *    of the phone always looking newest;
+     *  - an empty base_url/model (offline/telegram on the PC) does not
+     *    wipe the endpoint stored for an AI platform, and a value
+     *    equal to the platform default is stored as empty so defaults
+     *    stay dynamic.
+     * Returns true if the config was applied.
      */
     static boolean applyProviderJson(Context c, org.json.JSONObject o) {
         if (o == null) return false;
@@ -317,42 +403,67 @@ public class Store {
         if (!cfg.has("platform") && !cfg.has("api_key")
                 && !cfg.has("bot_token") && !cfg.has("model")
                 && !cfg.has("base_url")) return false;
-        String platform = cfg.optString("platform", providerPlatform(c))
-                .trim().toLowerCase(java.util.Locale.US);
+        String platform = strField(cfg, "platform", providerPlatform(c))
+                .toLowerCase(java.util.Locale.US);
         if (!isPlatform(platform)) platform = providerPlatform(c);
+
         String apiKey = providerApiKey(c);
-        if (cfg.has("api_key")) {
-            String v = cfg.optString("api_key", "").trim();
-            if (v.indexOf('•') < 0 && !v.startsWith("***")) apiKey = v;
-        }
+        String inKey = strField(cfg, "api_key", "");
+        if (secretOk(inKey)) apiKey = inKey;
+        else if (!platform.equals(providerPlatform(c))
+                && !(("anthropic".equals(platform)
+                        || "claude".equals(platform))
+                    && ("anthropic".equals(providerPlatform(c))
+                        || "claude".equals(providerPlatform(c)))))
+            apiKey = "";  // never carry one platform's key to another
         String botToken = providerBotToken(c);
-        if (cfg.has("bot_token")) {
-            String v = cfg.optString("bot_token", "").trim();
-            if (v.indexOf('•') < 0 && !v.startsWith("***")) botToken = v;
+        String inToken = normalizeBotToken(strField(cfg, "bot_token", ""));
+        if (secretOk(inToken)) botToken = inToken;
+
+        boolean switched = !platform.equals(providerPlatform(c));
+        String baseUrl = switched ? ""
+                : trim(get(c, "provider_base_url", ""));
+        String inBase = strField(cfg, "base_url", "");
+        if (inBase.length() > 0 && Provider.baseUrlOk(platform, inBase))
+            baseUrl = inBase;
+        if (baseUrl.equals(defaultBaseUrl(platform))) baseUrl = "";
+
+        String model = switched ? "" : trim(get(c, "provider_model", ""));
+        String inModel = strField(cfg, "model", "");
+        if (inModel.length() > 0 && Provider.modelOk(inModel))
+            model = inModel;
+        if (model.equals(defaultModel(platform))) model = "";
+
+        String chatId = providerAllowedChatId(c);
+        if (cfg.has("allowed_chat_id") && !cfg.isNull("allowed_chat_id")) {
+            Object v = cfg.opt("allowed_chat_id");
+            String inChat = v instanceof Number
+                    ? String.valueOf(((Number) v).longValue())
+                    : v instanceof String
+                            ? normalizeChatId((String) v) : null;
+            if (inChat != null && (inChat.length() == 0
+                    || TelegramLogic.validChatId(inChat)))
+                chatId = inChat;
         }
-        boolean sync = cfg.has("sync_keys_with_phone")
-                ? cfg.optBoolean("sync_keys_with_phone", providerSync(c))
-                : providerSync(c);
-        boolean ok = saveProvider(c, platform,
-                cfg.has("bot_name") ? cfg.optString("bot_name", "")
-                        : providerBotName(c),
-                apiKey, botToken,
-                cfg.has("base_url") ? cfg.optString("base_url", "")
-                        : (platform.equals(providerPlatform(c))
-                                ? providerBaseUrl(c) : ""),
-                cfg.has("model") ? cfg.optString("model", "")
-                        : (platform.equals(providerPlatform(c))
-                                ? providerModel(c) : ""),
-                cfg.has("allowed_chat_id")
-                        ? cfg.optString("allowed_chat_id", "")
-                        : providerAllowedChatId(c),
-                sync);
-        long remoteAt = cfg.optLong("updated_at", 0);
-        if (ok && remoteAt > 0)
-            sp(c).edit().putString("provider_updated_at",
-                    String.valueOf(Math.max(remoteAt,
-                            System.currentTimeMillis()))).commit();
-        return ok;
+
+        String botName = providerBotName(c);
+        if (cfg.has("bot_name")) {
+            String inName = strField(cfg, "bot_name", botName);
+            if (inName.length() <= 64
+                    && !inName.matches(".*[\\x00-\\x1f\\x7f].*"))
+                botName = inName;
+        }
+
+        long remoteAt = 0;
+        Object at = cfg.opt("updated_at");
+        if (at instanceof Number) remoteAt = ((Number) at).longValue();
+        else if (at instanceof String) {
+            try { remoteAt = Long.parseLong(((String) at).trim()); }
+            catch (Exception ignored) { }
+        }
+
+        return saveProviderAt(c, platform, botName, apiKey, botToken,
+                baseUrl, model, chatId, providerSync(c), remoteAt);
     }
 
 
@@ -373,7 +484,7 @@ public class Store {
 
     static boolean telegramEligible(Context c) {
         return "telegram".equals(providerPlatform(c))
-                && providerBotToken(c).length() > 0
+                && TelegramLogic.validBotToken(providerBotToken(c))
                 && TelegramLogic.validChatId(providerAllowedChatId(c))
                 && telegramListening(c);
     }
@@ -460,7 +571,7 @@ public class Store {
                 .format(new java.util.Date());
         String entry = stamp + "  " + line + "\n";
         String next = entry + old;
-        if (next.length() > 20000) next = next.substring(0, 20000);
+        if (next.length() > 8000) next = next.substring(0, 8000);
         set(c, "log", next);
     }
 }

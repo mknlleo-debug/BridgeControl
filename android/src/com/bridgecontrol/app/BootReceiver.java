@@ -14,6 +14,8 @@ import android.util.Log;
 public class BootReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context c, Intent intent) {
+        String act=intent==null?null:intent.getAction();
+        if(!Intent.ACTION_BOOT_COMPLETED.equals(act)&&!Intent.ACTION_MY_PACKAGE_REPLACED.equals(act))return;
         try {
             boolean board = "1".equals(Store.get(c, "board_on", "0"));
             if (!board && !Store.telegramEligible(c)) return;

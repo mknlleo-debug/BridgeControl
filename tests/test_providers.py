@@ -190,7 +190,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(handler.replies[-1][0], 403)
         self.assertEqual(bridge.provider_load()["api_key"], "")
 
-        # Unpaired: 401. Paired read-only: 403. Paired full: ok.
+        # Unpaired: 401. Any paired phone (even full): 403, PC page only (C6).
         handler = FakeHandler(local=False)
         handler.handle_providers_post(None, {"platform": "offline"})
         self.assertEqual(handler.replies[-1][0], 401)
@@ -200,7 +200,7 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(handler.replies[-1][0], 403)
         handler.handle_providers_post(self.phone, {
             "platform": "openai", "api_key": API_KEY})
-        self.assertEqual(handler.replies[-1][0], 200)
+        self.assertEqual(handler.replies[-1][0], 403)
 
     def test_sync_auth_and_flag(self):
         self.save({"platform": "openai", "api_key": API_KEY,
@@ -235,6 +235,7 @@ class ProviderTests(unittest.TestCase):
             "direction": "push",
             "config": {"platform": "openai", "model": "gpt-4o",
                        "api_key": "sk-other-999988887777",
+                       "updated_at": bridge.provider_load()["updated_at"] + 1000,
                        "sync_keys_with_phone": True}})
         code, body = phone.replies[-1]
         self.assertEqual(code, 200)
@@ -254,7 +255,8 @@ class ProviderTests(unittest.TestCase):
 
         new_key = "sk-newkey-555544443333"
         phone.handle_providers_sync(self.phone, {
-            "direction": "push", "config": {"api_key": new_key}})
+            "direction": "push", "config": {"api_key": new_key,
+                "updated_at": bridge.provider_load()["updated_at"] + 1000}})
         code, body = phone.replies[-1]
         self.assertEqual(code, 200)
         self.assertTrue(body["secrets_applied"])

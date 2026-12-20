@@ -46,20 +46,23 @@ public class Theme {
 
     static int current(Context c) {
         try {
-            return Integer.parseInt(Store.get(c, "theme", "0"));
+            int i = Integer.parseInt(Store.get(c, "theme", "0"));
+            return Math.max(0, Math.min(i, P.length - 1));
         } catch (Exception e) {
             return 0;
         }
     }
 
     static void set(Context c, int i) {
-        Store.set(c, "theme", String.valueOf(i));
+        Store.set(c, "theme",
+                String.valueOf(Math.max(0, Math.min(i, P.length - 1))));
     }
 
     /** 0 = صغير، 1 = عادي، 2 = كبير */
     static int fontStep(Context c) {
         try {
-            return Integer.parseInt(Store.get(c, "font_step", "1"));
+            int s = Integer.parseInt(Store.get(c, "font_step", "1"));
+            return Math.max(0, Math.min(s, 2));
         } catch (Exception e) {
             return 1;
         }
